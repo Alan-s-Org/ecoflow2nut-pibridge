@@ -201,6 +201,23 @@ ecoflow-nut-bridge -f` — look for `ble.authenticated` then `state.updated`.
 > The Pi is powered from the station's own USB-A port, so keep `auto_shutdown.cut_usb`
 > at its default `false` — cutting USB would kill the bridge itself.
 
+#### Keeping a Pi Zero 2W responsive
+
+The Zero 2W has four slow cores and 512 MB of RAM. The bridge is tuned for it:
+
+* The NUT state file is rewritten only when a value NUT reports changes (and at
+  least every 30 s), not on every frame the device pushes.
+* `state.updated` is logged at INFO only when the status or the whole-percent
+  SoC changes; every other frame is DEBUG. Keep `logging.level: INFO` so the
+  journal does not write a line per second to the SD card.
+* Chart queries use the SQLite rollup (see *Telemetry history*), are cached for
+  up to a minute and shared by every open dashboard, and a live chart only
+  re-queries once a new bucket can have filled.
+
+Stay on bare-metal systemd rather than Docker on the Zero: Docker adds its own
+daemon plus a second D-Bus and `bluetoothd` inside the container. Prefer SQLite
+over Postgres here, and leave `sqlite.min_interval_seconds` at 10 or more.
+
 ## 6. Configuration reference
 
 Full annotated example: [`config/config.example.yaml`](config/config.example.yaml).
@@ -713,7 +730,16 @@ sqlite:
 
 The systemd unit declares `StateDirectory=ecoflow-nut`, so
 `/var/lib/ecoflow-nut` is created owned by the service user automatically. WAL
-mode keeps SD-card wear low. Keep the file on local storage — SQLite over an
+mode keeps SD-card wear low.
+
+Each row carries an integer epoch column `t`, and a per-minute rollup table
+(`<table>_1m`, sums and counts per metric, kept current by an insert trigger)
+answers any chart whose buckets are whole minutes. Only the two clipped minutes
+at the window's edges are read from raw rows, so the averages are identical to a
+raw scan while a 30-day chart reads ~43k rows instead of ~260k (about 6x faster,
+measured on a 90-day, 10 s database). A database from an older version is
+migrated in place on the first start after the upgrade: expect that start to
+take up to a minute on a Pi Zero 2W with a full 90 days of history. Keep the file on local storage — SQLite over an
 NFS/SMB share is unreliable; use Postgres for a remote database.
 
 **Option B — Postgres (central/remote server).** For a shared database on
@@ -811,6 +837,26 @@ Settings → **UPS Settings**:
 * Remote NUT server IP: the bridge host.
 * UPS name: `ecoflow`, port `4141`.
 * Username/password: the `monuser` credentials from `upsd.users`.
+
+### Several servers on one DELTA 3
+
+`upsd` serves any number of clients, so each server simply points at the same
+`ecoflow@<bridge-host>:4141` as a **secondary** (Unraid's "remote" mode is one).
+Recommended setup for, say, three servers:
+
+1. Give each server its own user in `/etc/nut/upsd.users` (examples are
+   commented in the shipped file), so each one has its own password and shows up
+   under its own name in the `upsd` log. `upsc -c ecoflow@localhost:4141` on the
+   bridge lists the addresses of the connected clients.
+2. Stagger the shutdowns on the clients, least important first. Every client
+   sees the same `OB` / `OB LB` status at the same moment, so the staggering
+   lives in each client's own settings: on Unraid, the UPS settings' shutdown
+   condition (battery level, runtime left or time on battery; e.g. 60 %, 40 %,
+   then `OB LB` at `low_battery_percent` for the last one); on a plain Linux
+   `upsmon`, an `upssched` timer on `ONBATT`.
+3. If you use `auto_shutdown.min_load_watts`, set it **above** the draw of what
+   should stay on (network gear) and **below** the draw with the *smallest*
+   server still idling, so the cut waits until the last server is down.
 
 ### Synology DSM
 

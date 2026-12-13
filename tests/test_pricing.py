@@ -93,15 +93,17 @@ def test_both_backends_meter_cost_on_ac_input_only() -> None:
 
     from ecoflow_nut import db, db_sqlite
 
-    sources = {
-        "postgres": inspect.getsource(db.TelemetryStore.energy_series),
-        "sqlite": inspect.getsource(db_sqlite.SqliteTelemetryStore._energy_series_sync),
-    }
-    for backend, source in sources.items():
-        assert "avg(ac_input_watts)" in source, f"{backend} does not meter on AC input"
-        assert (
-            "avg(input_watts)" not in source
-        ), f"{backend} meters on total input, which bills solar as grid energy"
+    pg = inspect.getsource(db.TelemetryStore.energy_series)
+    assert "avg(ac_input_watts)" in pg, "postgres does not meter on AC input"
+    assert (
+        "avg(input_watts)" not in pg
+    ), "postgres meters on total input, which bills solar as grid energy"
+    # SQLite averages through its rollup helper, so pin the metric list it asks for.
+    lite = inspect.getsource(db_sqlite.SqliteTelemetryStore._energy_series_sync)
+    assert '"ac_input_watts"' in lite, "sqlite does not meter on AC input"
+    assert (
+        '"input_watts"' not in lite
+    ), "sqlite meters on total input, which bills solar as grid energy"
 
 
 def _hourly(hours: int, **watts: float) -> list[dict[str, float | str]]:

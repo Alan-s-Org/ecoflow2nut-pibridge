@@ -466,7 +466,12 @@ export const history = {
     el("#chartLive")?.classList.toggle("active", sharedWindow.live);
   },
 
-  /** In live mode each state tick slides the window forward to "now". */
+  /**
+   * In live mode each state tick slides the window forward to "now". The data
+   * is only re-queried once a new bucket can have filled: a 7-day chart has
+   * ~25-minute buckets, so re-reading it every 5 s cost the Pi a full history
+   * scan for a picture that could not have changed.
+   */
   onTick() {
     if (!sharedWindow.live || !this.chart) return;
     const span = sharedWindow.until - sharedWindow.since;
@@ -474,7 +479,7 @@ export const history = {
     sharedWindow.since = now - span;
     sharedWindow.until = now;
     this.chart.setWindow(now - span, now, { live: true, silent: true });
-    this.fetch();
+    if (now - (this.lastFetchAt || 0) >= (this.bucketMs || 0)) this.fetch();
   },
 
   async fetch() {
@@ -490,6 +495,7 @@ export const history = {
     const width = el("#chart")?.clientWidth || 600;
     const maxPoints = Math.min(1000, Math.max(60, Math.round(width / 3)));
     const gen = ++this.generation;
+    this.lastFetchAt = Date.now();
     try {
       const d = await api("api/history?" + new URLSearchParams({
         since: Math.floor(sharedWindow.since / 1000),
@@ -497,6 +503,7 @@ export const history = {
         max_points: maxPoints,
       }));
       if (gen !== this.generation || !this.chart) return;   // a newer request won
+      this.bucketMs = (d.bucket_seconds || 0) * 1000;
       this.chart.setData(d.points || [], { bucketSeconds: d.bucket_seconds });
       const bucket = formatBucket(d.bucket_seconds);
       el("#historyNote").textContent = d.points?.length

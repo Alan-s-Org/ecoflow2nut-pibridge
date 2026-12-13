@@ -9,10 +9,17 @@ self-contained on a Raspberry Pi. It mirrors :class:`ecoflow_nut.db.TelemetrySto
 ``asyncio.to_thread`` and an :class:`asyncio.Lock` serialises access to the single
 connection (kept ``check_same_thread=False`` for that reason).
 
-Timestamps are stored in SQLite's own ``datetime('now')`` UTC text format
-(``YYYY-MM-DD HH:MM:SS``) so range filters are plain lexicographic comparisons,
-and history buckets are computed from ``strftime('%s', ts)`` (works on the older
-SQLite shipped by Raspberry Pi OS, which lacks ``unixepoch()``).
+Each row carries an integer epoch column ``t`` (indexed with the device), so
+windowing and bucketing are integer arithmetic. The original text ``ts`` column
+is kept for readability and for older databases, which are migrated in place on
+first start: parsing ``ts`` with ``strftime`` on every row of every chart query
+was the main cost on a Raspberry Pi Zero.
+
+A per-minute rollup table (``<table>_1m``) holds the sum and count of each metric,
+kept current by a trigger on every insert. A window whose buckets are whole
+minutes reads that table for its interior and the raw rows only for its two
+partial edge minutes, so a 30-day chart touches ~43k rows instead of ~260k. The
+sums and counts make the result identical to averaging the raw rows.
 """
 
 from __future__ import annotations
@@ -20,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import math
 import sqlite3
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -34,14 +42,7 @@ log = structlog.get_logger(__name__)
 
 
 def _window_bounds(since: float, until: float) -> tuple[int, int]:
-    """Whole-second bounds for a window, widened so nothing is truncated inward.
-
-    ``datetime(<int>, 'unixepoch')`` renders the same ``YYYY-MM-DD HH:MM:SS`` UTC
-    shape as the column's ``datetime('now')`` default, so the comparison stays the
-    plain lexicographic one this module relies on. (The ``unixepoch()`` *function*
-    is deliberately avoided -- it needs SQLite 3.38, newer than Raspberry Pi OS
-    ships; the modifier form used here is ancient.)
-    """
+    """Whole-second bounds for a window, widened so nothing is truncated inward."""
     return math.floor(since), math.ceil(until)
 
 
@@ -73,6 +74,7 @@ class SqliteTelemetryStore:
     def __init__(self, config: SqliteConfig) -> None:
         self._config = config
         self._table = _ident(config.table)
+        self._rollup = _ident(f"{config.table}_1m")
         self._conn: sqlite3.Connection | None = None
         self._lock = asyncio.Lock()
         self._last_write_monotonic = 0.0
@@ -94,19 +96,104 @@ class SqliteTelemetryStore:
         # WAL + NORMAL: durable enough for telemetry, far less SD-card wear.
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        table = self._table
         columns = ",\n                ".join(
             f"{name} {affinity}" for name, affinity in _COLUMN_TYPES.items()
         )
         conn.executescript(f"""
-            CREATE TABLE IF NOT EXISTS {self._table} (
+            CREATE TABLE IF NOT EXISTS {table} (
                 ts     TEXT NOT NULL DEFAULT (datetime('now')),
                 device TEXT NOT NULL,
-                {columns}
+                {columns},
+                t      INTEGER
             );
-            CREATE INDEX IF NOT EXISTS {self._table}_device_ts_idx
-                ON {self._table} (device, ts DESC);
             """)
         self._add_missing_columns(conn)
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if "t" not in existing:
+            # Database from before the integer column: add it and fill it once.
+            log.warning("db.migrating", step="epoch_column", path=self._config.path)
+            started = time.monotonic()
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN t INTEGER")
+            conn.execute(f"UPDATE {table} SET t = CAST(strftime('%s', ts) AS INTEGER)")
+            log.info(
+                "db.migrated",
+                step="epoch_column",
+                seconds=round(time.monotonic() - started, 1),
+            )
+
+        rollup = self._rollup
+        sums = ", ".join(f"s_{c} REAL, c_{c} INTEGER" for c in _METRIC_COLUMNS)
+        had_rollup = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (rollup,),
+        ).fetchone()
+        t_expr = "coalesce(NEW.t, CAST(strftime('%s', NEW.ts) AS INTEGER))"
+        new_vals = ", ".join(f"NEW.{c}, NEW.{c} IS NOT NULL" for c in _METRIC_COLUMNS)
+        upsert = ", ".join(
+            f"s_{c} = coalesce(s_{c}, 0) + coalesce(excluded.s_{c}, 0), "
+            f"c_{c} = c_{c} + excluded.c_{c}"
+            for c in _METRIC_COLUMNS
+        )
+        conn.executescript(f"""
+            CREATE TABLE IF NOT EXISTS {rollup} (
+                device TEXT NOT NULL,
+                t      INTEGER NOT NULL,
+                n      INTEGER NOT NULL,
+                {sums},
+                PRIMARY KEY (device, t)
+            ) WITHOUT ROWID;
+
+            CREATE INDEX IF NOT EXISTS {table}_device_t_idx ON {table} (device, t);
+            -- Superseded by the integer index; dropping it saves a write per row.
+            DROP INDEX IF EXISTS {table}_device_ts_idx;
+
+            -- Rows inserted without t (older tools, hand-written SQL) still get it.
+            CREATE TRIGGER IF NOT EXISTS {table}_fill_t AFTER INSERT ON {table}
+            WHEN NEW.t IS NULL BEGIN
+                UPDATE {table} SET t = CAST(strftime('%s', NEW.ts) AS INTEGER)
+                WHERE rowid = NEW.rowid;
+            END;
+
+            """)
+        # A metric added in a later version needs its rollup columns too. Old
+        # minutes then read as "no samples" for it (count 0), never as zero.
+        have = {row[1] for row in conn.execute(f"PRAGMA table_info({rollup})")}
+        for c in _METRIC_COLUMNS:
+            if f"s_{c}" not in have:
+                conn.execute(f"ALTER TABLE {rollup} ADD COLUMN s_{c} REAL")
+                conn.execute(
+                    f"ALTER TABLE {rollup} ADD COLUMN c_{c} INTEGER NOT NULL DEFAULT 0"
+                )
+        # Rebuilt on every start so it always covers the current metric list.
+        names = ", ".join(f"s_{c}, c_{c}" for c in _METRIC_COLUMNS)
+        conn.executescript(f"""
+            DROP TRIGGER IF EXISTS {table}_rollup;
+            CREATE TRIGGER {table}_rollup AFTER INSERT ON {table}
+            BEGIN
+                INSERT INTO {rollup} (device, t, n, {names}) VALUES (
+                    NEW.device, ({t_expr} / 60) * 60, 1, {new_vals}
+                )
+                ON CONFLICT (device, t) DO UPDATE SET n = n + 1, {upsert};
+            END;
+            """)
+        if not had_rollup:
+            # First start with the rollup: build it from whatever is already
+            # stored. A one-off full scan -- tens of seconds on a Pi Zero for a
+            # 90-day database -- after which the trigger keeps it current.
+            started = time.monotonic()
+            agg = ", ".join(f"sum({c}), count({c})" for c in _METRIC_COLUMNS)
+            names = ", ".join(f"s_{c}, c_{c}" for c in _METRIC_COLUMNS)
+            conn.execute(
+                f"INSERT OR REPLACE INTO {rollup} (device, t, n, {names}) "
+                f"SELECT device, (t / 60) * 60, count(*), {agg} FROM {table} "
+                "WHERE t IS NOT NULL GROUP BY device, (t / 60) * 60"
+            )
+            log.info(
+                "db.migrated",
+                step="minute_rollup",
+                seconds=round(time.monotonic() - started, 1),
+            )
         conn.commit()
         self._conn = conn
 
@@ -150,6 +237,7 @@ class SqliteTelemetryStore:
             return
         self._last_write_monotonic = now
         values = (
+            int(time.time()),
             device,
             state.soc_percent,
             state.ac_input_watts,
@@ -176,7 +264,7 @@ class SqliteTelemetryStore:
     def _insert_sync(self, values: tuple[Any, ...]) -> None:
         assert self._conn is not None
         placeholders = ", ".join(["?"] * len(values))
-        columns = "device, " + ", ".join(_COLUMN_TYPES)
+        columns = "t, device, " + ", ".join(_COLUMN_TYPES)
         self._conn.execute(
             f"INSERT INTO {self._table} ({columns}) VALUES ({placeholders})", values
         )
@@ -209,19 +297,7 @@ class SqliteTelemetryStore:
     def _history_sync(
         self, device: str, since: float, until: float, bucket: int
     ) -> list[dict[str, Any]]:
-        assert self._conn is not None
-        averages = ", ".join(f"avg({col}) AS {col}" for col in _METRIC_COLUMNS)
-        sql = (
-            "SELECT (CAST(strftime('%s', ts) AS INTEGER) / ?) * ? AS bucket, "
-            f"{averages} FROM {self._table} "
-            "WHERE device = ? "
-            "  AND ts >= datetime(?, 'unixepoch') "
-            "  AND ts <  datetime(?, 'unixepoch') "
-            "GROUP BY bucket ORDER BY bucket ASC"
-        )
-        rows = self._conn.execute(
-            sql, (bucket, bucket, device, *_window_bounds(since, until))
-        ).fetchall()
+        rows = self._bucketed(device, since, until, bucket, _METRIC_COLUMNS)
         return [
             {
                 "ts": datetime.fromtimestamp(int(r["bucket"]), tz=UTC).isoformat(),
@@ -229,6 +305,66 @@ class SqliteTelemetryStore:
             }
             for r in rows
         ]
+
+    def _bucketed(
+        self,
+        device: str,
+        since: float,
+        until: float,
+        bucket: int,
+        metrics: tuple[str, ...],
+    ) -> list[sqlite3.Row]:
+        """Per-bucket averages of ``metrics`` over ``[since, until)``.
+
+        Buckets are anchored to the Unix epoch. Whole-minute buckets read the
+        rollup for every minute fully inside the window and the raw rows only for
+        the clipped minutes at either edge, so the answer matches a raw scan.
+        """
+        assert self._conn is not None
+        start, end = _window_bounds(since, until)
+        first_minute = -(-start // 60) * 60
+        last_minute = (end // 60) * 60
+        if bucket % 60 or first_minute >= last_minute:
+            averages = ", ".join(f"avg({c}) AS {c}" for c in metrics)
+            sql = (
+                f"SELECT (t / ?) * ? AS bucket, {averages} FROM {self._table} "
+                "WHERE device = ? AND t >= ? AND t < ? "
+                "GROUP BY bucket ORDER BY bucket ASC"
+            )
+            return self._conn.execute(
+                sql, (bucket, bucket, device, start, end)
+            ).fetchall()
+
+        raw_cols = ", ".join(f"{c} AS s_{c}, {c} IS NOT NULL AS c_{c}" for c in metrics)
+        roll_cols = ", ".join(f"s_{c}, c_{c}" for c in metrics)
+        averages = ", ".join(
+            f"CAST(sum(s_{c}) AS REAL) / sum(c_{c}) AS {c}" for c in metrics
+        )
+        raw = (
+            f"SELECT t, {raw_cols} FROM {self._table} "
+            "WHERE device = ? AND t >= ? AND t < ?"
+        )
+        sql = (
+            f"SELECT (t / ?) * ? AS bucket, {averages} FROM ("
+            f"SELECT t, {roll_cols} FROM {self._rollup} "
+            "WHERE device = ? AND t >= ? AND t < ? "
+            f"UNION ALL {raw} UNION ALL {raw}"
+            ") GROUP BY bucket ORDER BY bucket ASC"
+        )
+        params = (
+            bucket,
+            bucket,
+            device,
+            first_minute,
+            last_minute,
+            device,
+            start,
+            first_minute,
+            device,
+            last_minute,
+            end,
+        )
+        return self._conn.execute(sql, params).fetchall()
 
     async def energy_series(
         self,
@@ -252,26 +388,19 @@ class SqliteTelemetryStore:
     def _energy_series_sync(
         self, device: str, since: float, until: float, bucket: int
     ) -> list[dict[str, Any]]:
-        assert self._conn is not None
-        sql = (
-            "SELECT (CAST(strftime('%s', ts) AS INTEGER) / ?) * ? AS bucket, "
-            "avg(ac_input_watts) AS in_w, avg(ac_output_watts) AS out_w, "
-            "avg(solar_input_watts) AS solar_w "
-            f"FROM {self._table} "
-            "WHERE device = ? "
-            "  AND ts >= datetime(?, 'unixepoch') "
-            "  AND ts <  datetime(?, 'unixepoch') "
-            "GROUP BY bucket ORDER BY bucket ASC"
+        rows = self._bucketed(
+            device,
+            since,
+            until,
+            bucket,
+            ("ac_input_watts", "ac_output_watts", "solar_input_watts"),
         )
-        rows = self._conn.execute(
-            sql, (bucket, bucket, device, *_window_bounds(since, until))
-        ).fetchall()
         return [
             {
                 "ts": datetime.fromtimestamp(int(r["bucket"]), tz=UTC).isoformat(),
-                "in_w": r["in_w"],
-                "out_w": r["out_w"],
-                "solar_w": r["solar_w"],
+                "in_w": r["ac_input_watts"],
+                "out_w": r["ac_output_watts"],
+                "solar_w": r["solar_input_watts"],
             }
             for r in rows
         ]
@@ -288,8 +417,15 @@ class SqliteTelemetryStore:
 
     def _prune_sync(self, device: str) -> None:
         assert self._conn is not None
+        cutoff = int(time.time()) - int(self._config.retention_days) * 86400
         self._conn.execute(
-            f"DELETE FROM {self._table} " "WHERE device = ? AND ts < datetime('now', ?)",
-            (device, f"-{self._config.retention_days} days"),
+            f"DELETE FROM {self._table} WHERE device = ? AND t < ?", (device, cutoff)
+        )
+        # Rollup minutes go with their raw rows. The one minute straddling the
+        # cutoff keeps its rollup row until the next prune; 90 days back, that
+        # is not worth a recount.
+        self._conn.execute(
+            f"DELETE FROM {self._rollup} WHERE device = ? AND t < ?",
+            (device, (cutoff // 60) * 60),
         )
         self._conn.commit()

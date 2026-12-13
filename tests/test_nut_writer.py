@@ -145,3 +145,45 @@ def test_writer_writes_atomically(tmp_path, nut):
     # No leftover temp files in the directory.
     leftovers = [p for p in (tmp_path / "sub").iterdir() if p.name != "ecoflow.dev"]
     assert leftovers == []
+
+
+def test_writer_skips_identical_rewrites(tmp_path, nut, monkeypatch):
+    """Most frames change nothing NUT reports; those must not touch the file."""
+    nut.dev_file_path = str(tmp_path / "ecoflow.dev")
+    writer = NutWriter(nut)
+    state = DeviceState(soc_percent=42, ac_input_present=False, ac_output_watts=80)
+    writer.write(state)
+    dev = tmp_path / "ecoflow.dev"
+    first = dev.stat().st_ino
+    writer.write(state)
+    assert dev.stat().st_ino == first, "identical content was rewritten"
+
+    writer.write(DeviceState(soc_percent=41, ac_input_present=False, ac_output_watts=80))
+    assert dev.stat().st_ino != first
+    assert "battery.charge: 41" in dev.read_text()
+
+
+def test_writer_refreshes_unchanged_file_periodically(tmp_path, nut, monkeypatch):
+    import ecoflow_nut.nut_writer as nw
+
+    nut.dev_file_path = str(tmp_path / "ecoflow.dev")
+    clock = [1000.0]
+    monkeypatch.setattr(nw.time, "monotonic", lambda: clock[0])
+    writer = NutWriter(nut)
+    state = DeviceState(soc_percent=42, ac_input_present=False, ac_output_watts=80)
+    writer.write(state)
+    dev = tmp_path / "ecoflow.dev"
+    first = dev.stat().st_ino
+    clock[0] += nw._REWRITE_UNCHANGED_SECONDS
+    writer.write(state)
+    assert dev.stat().st_ino != first
+
+
+def test_writer_recreates_a_deleted_file(tmp_path, nut):
+    nut.dev_file_path = str(tmp_path / "ecoflow.dev")
+    writer = NutWriter(nut)
+    state = DeviceState(soc_percent=42, ac_input_present=False, ac_output_watts=80)
+    writer.write(state)
+    (tmp_path / "ecoflow.dev").unlink()
+    writer.write(state)
+    assert (tmp_path / "ecoflow.dev").exists()

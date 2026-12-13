@@ -46,10 +46,17 @@ def bucket_seconds(span_seconds: float, max_points: int) -> int:
     Shared by both backends (and by the web layer, which reports it to the
     browser so the chart can label its resolution) to keep the arithmetic in one
     place. Rounds up, so the point count is never exceeded.
+
+    Widths over a minute are rounded up to a whole number of minutes. That keeps
+    the point count within the cap, and lets the SQLite store answer long windows
+    from its per-minute rollup instead of scanning every raw sample.
     """
     span = max(1, int(span_seconds))
     points = max(1, int(max_points))
-    return max(1, (span + points - 1) // points)
+    width = max(1, (span + points - 1) // points)
+    if width > 60:
+        width = -(-width // 60) * 60
+    return width
 
 
 def resolve_window(
