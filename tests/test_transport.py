@@ -156,6 +156,7 @@ def _client_for_dedupe_test():
     )
 
 
+
 def test_bluez_device_path_matches_bluetoothctl():
     """The path BlueZ exposes a device at, which is what Disconnect targets."""
     from ecoflow_nut.ble_client import bluez_device_path
@@ -577,17 +578,11 @@ async def test_a_disconnect_we_asked_for_does_not_log_like_a_fault(monkeypatch):
     levels: list[tuple[str, dict]] = []
 
     class _Log:
-        def info(self, event, **kw):
-            levels.append(("info", {"event": event, **kw}))
+        def info(self, event, **kw): levels.append(("info", {"event": event, **kw}))
+        def warning(self, event, **kw): levels.append(("warning", {"event": event, **kw}))
+        def debug(self, event, **kw): pass
 
-        def warning(self, event, **kw):
-            levels.append(("warning", {"event": event, **kw}))
-
-        def debug(self, event, **kw):
-            pass
-
-    async def _clear(_mac, _adapter):
-        return False
+    async def _clear(_mac, _adapter): return False
 
     monkeypatch.setattr(ble_client, "clear_stale_connection", _clear)
     original, ble_client.log = ble_client.log, _Log()

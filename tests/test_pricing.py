@@ -99,14 +99,16 @@ def test_both_backends_meter_cost_on_ac_input_only() -> None:
     }
     for backend, source in sources.items():
         assert "avg(ac_input_watts)" in source, f"{backend} does not meter on AC input"
-        assert (
-            "avg(input_watts)" not in source
-        ), f"{backend} meters on total input, which bills solar as grid energy"
+        assert "avg(input_watts)" not in source, (
+            f"{backend} meters on total input, which bills solar as grid energy"
+        )
 
 
 def _hourly(hours: int, **watts: float) -> list[dict[str, float | str]]:
     """One bucket per hour at noon-ish, so every bucket lands in the HP window."""
-    return [{"ts": f"2026-06-0{d + 1}T12:00:00+00:00", **watts} for d in range(hours)]
+    return [
+        {"ts": f"2026-06-0{d + 1}T12:00:00+00:00", **watts} for d in range(hours)
+    ]
 
 
 def test_a_solar_run_costs_nothing_and_shows_what_it_saved() -> None:

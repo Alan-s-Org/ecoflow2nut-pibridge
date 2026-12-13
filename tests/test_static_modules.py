@@ -56,9 +56,9 @@ def test_every_import_resolves(module: Path) -> None:
     for name, target in _imports(module.read_text()):
         source = STATIC / target
         assert source.exists(), f"{module.name} imports from missing {target}"
-        assert name in _exports(
-            source.read_text()
-        ), f"{module.name} imports '{name}' but {target} does not export it"
+        assert name in _exports(source.read_text()), (
+            f"{module.name} imports '{name}' but {target} does not export it"
+        )
 
 
 @pytest.mark.parametrize("module", MODULES, ids=lambda p: p.name)
@@ -97,9 +97,9 @@ def test_every_element_lookup_has_a_matching_id(module: Path) -> None:
     ids = set(re.findall(r'id="([\w-]+)"', (STATIC / "index.html").read_text()))
     referenced = set(re.findall(r'el\("#([\w-]+)"\)', module.read_text()))
     missing = sorted(referenced - ids)
-    assert (
-        not missing
-    ), f"{module.name} looks up ids that index.html does not define: {missing}"
+    assert not missing, (
+        f"{module.name} looks up ids that index.html does not define: {missing}"
+    )
 
 
 def test_the_share_bar_sizes_itself_from_the_raw_shares() -> None:
@@ -132,6 +132,6 @@ def test_the_meter_prefers_the_measured_pack_reading() -> None:
     while nothing charges.
     """
     source = (STATIC / "views.js").read_text()
-    assert (
-        "if (s.battery_watts != null)" in source
-    ), "an idle pack reports 0 W and that is a real reading, not a missing one"
+    assert "if (s.battery_watts != null)" in source, (
+        "an idle pack reports 0 W and that is a real reading, not a missing one"
+    )

@@ -47,13 +47,8 @@ def _template(key: str, *, lower: bool = False) -> str:
     value = "value_json." + key
     rendered = value + " | lower" if lower else value
     return (
-        "{{ "
-        + rendered
-        + " if "
-        + value
-        + " is defined and "
-        + value
-        + " is not none else none }}"
+        "{{ " + rendered + " if " + value + " is defined and "
+        + value + " is not none else none }}"
     )
 
 
@@ -94,7 +89,9 @@ SENSORS: tuple[dict[str, Any], ...] = (
     # Signed, so HA charts it either side of zero: positive charging.
     _sensor("battery_watts", "Battery power", unit="W", device_class="power"),
     _sensor("ac_input_voltage", "Grid voltage", unit="V", device_class="voltage"),
-    _sensor("runtime_seconds", "Runtime remaining", unit="s", device_class="duration"),
+    _sensor(
+        "runtime_seconds", "Runtime remaining", unit="s", device_class="duration"
+    ),
     _sensor(
         "remain_charge_minutes",
         "Time to full",
