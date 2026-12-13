@@ -9,14 +9,14 @@
  * ---------------------------------------------------------------------- */
 :root {
   color-scheme: dark;
-  --bg: #0f1115;
-  --surface: #151823;
-  --text: #e6e6e6;
-  --text-dim: #8a93a6;
+  --bg: #0b0b0a;
+  --surface: #151413;
+  --text: #efedeb;
+  --text-dim: #a9a6a3;
   --accent: #a9c2ff;
   --ok: #7ee2a8;
-  --warn: #f2c969;
-  --crit: #f29494;
+  --warn: #ff9f43;
+  --crit: #ff6b5e;
   --chart-grid: #222631;
   --chart-crosshair: #3a4356;
   --c-soc: #7ee2a8;
@@ -33,9 +33,9 @@
   /* Couleur d'état locale (hero, lignes) : surchargée par élément. */
   --st: var(--signal);
   --c: var(--text-dim);
-  --radius-sm: 10px;
-  --radius: 14px;
-  --radius-lg: 22px;
+  --radius-sm: 6px;
+  --radius: 6px;
+  --radius-lg: 8px;
   --rail: 216px;
   /* Height the floating tab bar reserves at the foot of the page. */
   --tabbar: 70px;
@@ -47,28 +47,28 @@
      needs something behind them worth blurring -- see the body gradient.
      Tint strength is deliberately high: legibility beats transparency, and a
      thinner glass would drop body text below its contrast floor. */
-  --glass: rgba(26, 30, 42, .62);
+  --glass: #151413;
   /* For anything that floats over content rather than sitting in the page --
      toasts, the save bar, tooltips -- where the thing behind is busy. */
-  --glass-strong: rgba(26, 30, 42, .86);
-  --glass-edge: rgba(255, 255, 255, .10);
-  --glass-hi: rgba(255, 255, 255, .09);
+  --glass-strong: #1f1d1c;
+  --glass-edge: #2c2928;
+  --glass-hi: transparent;
   /* Strokes in the flow diagram. Heavier than --glass-edge: a hairline
      tuned for a 1px border disappears once it is SVG geometry. */
   --ring: rgba(255, 255, 255, .22);
   --knob: #f1f3f7;
-  --glass-blur: saturate(180%) blur(24px);
+  --glass-blur: none;
   /* Fills *on* glass: soft for trays, plain for controls, hover for feedback.
      Translucent rather than solid, so a control still shows the backdrop and
      the layering stays readable as depth. */
-  --fill-soft: rgba(255, 255, 255, .05);
-  --fill: rgba(255, 255, 255, .10);
-  --fill-hover: rgba(255, 255, 255, .17);
-  --tint-a: rgba(88, 128, 255, .30);
-  --tint-b: rgba(255, 255, 255, .05);
-  --tint-c: rgba(196, 122, 255, .16);
+  --fill-soft: rgba(255, 255, 255, .04);
+  --fill: rgba(255, 255, 255, .08);
+  --fill-hover: rgba(255, 255, 255, .13);
+  --tint-a: transparent;
+  --tint-b: transparent;
+  --tint-c: transparent;
   --shadow-1: 0 1px 2px rgba(0, 0, 0, .3);
-  --shadow-glass: 0 10px 30px rgba(0, 0, 0, .32);
+  --shadow-glass: none;
 }
 
 @media (prefers-color-scheme: light) {
@@ -76,12 +76,12 @@
     color-scheme: light;
     --bg: #f4f3f0;
     --surface: #ffffff;
-    --text: #1a1d24;
-    --text-dim: #656d7e;
+    --text: #252322;
+    --text-dim: #5c5f57;
     --accent: #2f5bd0;
     --ok: #1a7f4b;
-    --warn: #8a6100;
-    --crit: #b3261e;
+    --warn: #b45309;
+    --crit: #c0261c;
     --chart-grid: #e4e8ef;
     --chart-crosshair: #9aa3b4;
     --c-soc: #1a7f4b;
@@ -95,21 +95,21 @@
     --c-out: #c25a1c;
     --sun: #b86e00;
     --signal: #3f8a23;
-    --glass: rgba(255, 255, 255, .92);
-    --glass-strong: rgba(255, 255, 255, .90);
-    --glass-edge: rgba(16, 24, 40, .10);
-    --glass-hi: rgba(255, 255, 255, .85);
+    --glass: #ffffff;
+    --glass-strong: #ffffff;
+    --glass-edge: rgba(37, 35, 34, .12);
+    --glass-hi: transparent;
     --ring: rgba(16, 24, 40, .20);
     --knob: #ffffff;
-    --glass-blur: saturate(180%) blur(24px);
-    --fill-soft: rgba(16, 24, 40, .035);
-    --fill: rgba(16, 24, 40, .07);
-    --fill-hover: rgba(16, 24, 40, .12);
-    --tint-a: rgba(16, 24, 40, .04);
-    --tint-b: rgba(16, 24, 40, .03);
-    --tint-c: rgba(16, 24, 40, .03);
+    --glass-blur: none;
+    --fill-soft: rgba(37, 35, 34, .035);
+    --fill: rgba(37, 35, 34, .07);
+    --fill-hover: rgba(37, 35, 34, .12);
+    --tint-a: transparent;
+    --tint-b: transparent;
+    --tint-c: transparent;
     --shadow-1: 0 1px 2px rgba(16, 24, 40, .06);
-    --shadow-glass: 0 10px 30px rgba(16, 24, 40, .10);
+    --shadow-glass: none;
   }
 }
 
@@ -117,12 +117,12 @@
   color-scheme: light;
   --bg: #f4f3f0;
   --surface: #ffffff;
-  --text: #1a1d24;
-  --text-dim: #656d7e;
+  --text: #252322;
+  --text-dim: #5c5f57;
   --accent: #2f5bd0;
   --ok: #1a7f4b;
-  --warn: #8a6100;
-  --crit: #b3261e;
+  --warn: #b45309;
+  --crit: #c0261c;
   --chart-grid: #e4e8ef;
   --chart-crosshair: #9aa3b4;
   --c-soc: #1a7f4b;
@@ -136,21 +136,21 @@
   --c-out: #c25a1c;
   --sun: #b86e00;
   --signal: #3f8a23;
-  --glass: rgba(255, 255, 255, .92);
-  --glass-strong: rgba(255, 255, 255, .90);
-  --glass-edge: rgba(16, 24, 40, .10);
-  --glass-hi: rgba(255, 255, 255, .85);
+  --glass: #ffffff;
+  --glass-strong: #ffffff;
+  --glass-edge: rgba(37, 35, 34, .12);
+  --glass-hi: transparent;
   --ring: rgba(16, 24, 40, .20);
   --knob: #ffffff;
-  --glass-blur: saturate(180%) blur(24px);
-  --fill-soft: rgba(16, 24, 40, .035);
-  --fill: rgba(16, 24, 40, .07);
-  --fill-hover: rgba(16, 24, 40, .12);
-  --tint-a: rgba(16, 24, 40, .04);
-  --tint-b: rgba(16, 24, 40, .03);
-  --tint-c: rgba(16, 24, 40, .03);
+  --glass-blur: none;
+  --fill-soft: rgba(37, 35, 34, .035);
+  --fill: rgba(37, 35, 34, .07);
+  --fill-hover: rgba(37, 35, 34, .12);
+  --tint-a: transparent;
+  --tint-b: transparent;
+  --tint-c: transparent;
   --shadow-1: 0 1px 2px rgba(16, 24, 40, .06);
-  --shadow-glass: 0 10px 30px rgba(16, 24, 40, .10);
+  --shadow-glass: none;
 }
 
 /* ---------------------------------------------------------------------- *
@@ -1211,3 +1211,59 @@ button.danger:disabled { opacity: .4; cursor: not-allowed; }
 }
 .dv2-stack, .dv2 .card { min-width: 0; }
 .scale-mk.back { transform: none; margin-left: 4px; text-align: left; }
+
+/* ---------------------------------------------------------------------- *
+ * Alignement sur la maquette validée (13 déc. 2026) : surfaces opaques et
+ * filets fins, barre du haut avec onglets au lieu du rail, contenu centré,
+ * titres de section en jaune mono précédés d'un carré lime.
+ * ---------------------------------------------------------------------- */
+body { background: var(--bg); font-family: Inter, -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif; }
+.appbar, .nav, .card, .save-bar, .toast, .chart-tip, dialog, .hero, .tile {
+  -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none;
+}
+.appbar { background: color-mix(in srgb, var(--bg) 92%, transparent); border-bottom: 1px solid var(--glass-edge); }
+.appbar h1 { font: 500 .8rem/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .06em; text-transform: uppercase; }
+.card { border-radius: var(--radius); }
+.dv2 .lbl { color: var(--sun); display: flex; align-items: center; gap: 8px; }
+.dv2 .lbl::before { background: var(--signal); }
+.hero { border-radius: var(--radius-lg); }
+.hero-col { min-height: 250px; }
+.hero-tick { font-size: 11px; padding: 2px 6px; opacity: .8; }
+.tile .v { font-size: 2.1rem; }
+.unk.first { border-top: 1px dashed var(--glass-edge); }
+.unk { border-top: 0; margin-top: 0; padding-top: 8px; }
+.unk-hint { margin: 8px 0 0; font-size: .85rem; color: var(--text-dim); }
+.srv.local .dt { background: var(--text-dim); }
+.srv.local { cursor: default; }
+.srv.local:hover { background: none; }
+.scale-mk.up { top: -16px; transform: translateX(-1px); text-align: left; }
+.scale-mk.up::after { height: 42px; margin: 3px 0 0; }
+.scale-mk.back { top: 4px; }
+.h { width: 42px; }
+.h svg.ic { width: 18px; height: 18px; color: var(--sun); }
+.h .track { height: 48px; width: 100%; }
+.hrs-in { position: relative; }
+.hrs-in .trace { position: absolute; left: 0; pointer-events: none; overflow: visible; }
+
+@media (min-width: 900px) {
+  body { grid-template-columns: minmax(0, 1fr); grid-template-areas: "bar" "nav" "main"; grid-template-rows: auto auto 1fr; }
+  .nav {
+    flex-direction: row; justify-content: center; gap: 6px; padding: 10px 20px;
+    background: transparent; border: 0; border-bottom: 1px solid var(--glass-edge);
+  }
+  .nav a {
+    min-height: 32px; padding: 0 14px; border-radius: 999px; font-size: .85rem; gap: .45rem;
+    box-shadow: inset 0 0 0 1px var(--glass-edge);
+  }
+  .nav a.active { background: var(--text); color: var(--bg); box-shadow: none; }
+  .nav-icon { display: none; }
+  main { margin-inline: auto; max-width: 1120px; padding: 24px 20px 40px; }
+}
+.scale { height: 92px; }
+.scale-mk.back { top: 30px; transform: translateX(-1px); text-align: left; }
+.scale-mk.back::after { display: none; }
+.scale-mk.back::before { content: ""; display: block; width: 1px; height: 26px; background: var(--text-dim); margin: 0 0 3px; }
+/* Le repère reste lisible sur la colonne pleine comme vide : le chiffre a sa pastille. */
+.hero-tick { font-size: 0; border-top-color: color-mix(in srgb, var(--bg) 70%, transparent); }
+.hero-tick::before { content: attr(data-v); font-size: 10px; background: var(--bg); color: var(--text); padding: 0 4px; border-radius: 2px; }
+@media (max-width: 899px) { .nav { background: var(--glass-strong); } }

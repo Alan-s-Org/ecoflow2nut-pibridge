@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from ecoflow_nut.config import SqliteConfig
+from ecoflow_nut.config import PricingConfig, SqliteConfig
 from ecoflow_nut.db import bucket_seconds
 from ecoflow_nut.db_sqlite import SqliteTelemetryStore
 from ecoflow_nut.state import DeviceState
@@ -39,6 +39,16 @@ async def _store(tmp_path: Path, **kw: object) -> SqliteTelemetryStore:
     store = SqliteTelemetryStore(config)
     await store.connect()
     return store
+
+
+def _flat_price(price: float) -> PricingConfig:
+    """Même prix en heures creuses et pleines.
+
+    Avec seul ``price_hp`` renseigné, un test lancé entre 22 h et 6 h (heure du
+    runner) tombait tout entier en heures creuses, gratuites par défaut, et
+    voyait un coût nul : il dépendait de l'heure. Un tarif unique l'en libère.
+    """
+    return PricingConfig(enabled=True, price_hp=price, price_hc=price)
 
 
 async def _record_at(
@@ -395,7 +405,6 @@ async def test_solar_is_never_billed_as_grid_energy(tmp_path: Path) -> None:
     a refactor reaching for the more obvious-sounding "input" column would have
     silently inflated every figure on the Energy page.
     """
-    from ecoflow_nut.config import PricingConfig
     from ecoflow_nut.pricing import compute_energy
 
     store = await _store(tmp_path)
@@ -420,13 +429,7 @@ async def test_solar_is_never_billed_as_grid_energy(tmp_path: Path) -> None:
             (row["in_w"] or 0.0) == 0.0 for row in series
         ), "the grid series must see none of the solar"
 
-        money = compute_energy(
-            # Same price in both windows: the samples are placed relative to
-            # "now", so whether they fall in HC or HP depends on the clock.
-            series,
-            600,
-            PricingConfig(enabled=True, price_hp=0.25, price_hc=0.25),
-        )
+        money = compute_energy(series, 600, _flat_price(0.25))
         assert money["grid_kwh"] == 0.0
         assert money["total_cost"] == 0.0
         assert money["peak_grid_watts"] == 0.0
@@ -436,7 +439,6 @@ async def test_solar_is_never_billed_as_grid_energy(tmp_path: Path) -> None:
 
 async def test_mains_draw_is_still_billed(tmp_path: Path) -> None:
     """The other half: AC input must actually reach the bill."""
-    from ecoflow_nut.config import PricingConfig
     from ecoflow_nut.pricing import compute_energy
 
     store = await _store(tmp_path)
@@ -454,13 +456,7 @@ async def test_mains_draw_is_still_billed(tmp_path: Path) -> None:
         store._conn.commit()  # type: ignore[union-attr]
 
         series = await store.energy_series("ecoflow", minutes=120, bucket_width=600)
-        money = compute_energy(
-            # Same price in both windows: the samples are placed relative to
-            # "now", so whether they fall in HC or HP depends on the clock.
-            series,
-            600,
-            PricingConfig(enabled=True, price_hp=0.25, price_hc=0.25),
-        )
+        money = compute_energy(series, 600, _flat_price(0.25))
         assert money["grid_kwh"] == pytest.approx(0.6, abs=0.01), "600 W for an hour"
         assert money["total_cost"] > 0
     finally:
@@ -474,7 +470,6 @@ async def test_solar_reaches_the_savings_figure(tmp_path: Path) -> None:
     drop it and the Energy page would quietly report zero saved forever, which
     reads as "solar is not helping" rather than as a bug.
     """
-    from ecoflow_nut.config import PricingConfig
     from ecoflow_nut.pricing import compute_energy
 
     store = await _store(tmp_path)
@@ -493,9 +488,7 @@ async def test_solar_reaches_the_savings_figure(tmp_path: Path) -> None:
         series = await store.energy_series("ecoflow", minutes=120, bucket_width=600)
         assert all(row["solar_w"] == pytest.approx(500.0) for row in series)
 
-        money = compute_energy(
-            series, 600, PricingConfig(enabled=True, price_hp=0.20, price_hc=0.20)
-        )
+        money = compute_energy(series, 600, _flat_price(0.20))
         assert money["total_cost"] == 0.0, "nothing was bought"
         assert money["solar_savings"] > 0, "but the sun did the work"
         assert money["net_saving"] == pytest.approx(money["load_cost"])
