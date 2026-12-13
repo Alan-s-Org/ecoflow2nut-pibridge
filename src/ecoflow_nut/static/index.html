@@ -45,124 +45,98 @@
 
   <!-- ---------------------------------------------------------------- -->
   <section data-view="dashboard" hidden>
-    <div class="dash-grid">
-    <div class="card flow-card">
-      <svg id="flow" class="flow" viewBox="0 0 360 320" role="img"
-           aria-labelledby="flowTitle" preserveAspectRatio="xMidYMid meet">
-        <title id="flowTitle">Live power flow</title>
+    <div class="dv2">
 
-        <!-- wires: authored source -> sink, so one dash animation serves both -->
-        <path class="wire" id="wAcIn"  d="M 80 68 V 84 Q 80 96 92 96 H 180"/>
-        <path class="wire" id="wSolar" d="M 280 68 V 84 Q 280 96 268 96 H 180"/>
-        <path class="wire" id="wAcOut" d="M 180 204 V 224 Q 180 236 168 236 H 60"/>
-        <path class="wire" id="wDc"    d="M 180 204 V 236"/>
-        <path class="wire" id="wUsb"   d="M 180 204 V 224 Q 180 236 192 236 H 300"/>
-
-        <!-- battery -->
-        <circle class="orb-well" cx="180" cy="150" r="54"/>
-        <clipPath id="orbClip"><circle cx="180" cy="150" r="54"/></clipPath>
-        <!-- The reserve marker is clipped with the fill: its ends are the orb's
-             full diameter, so anywhere but the centre it would otherwise poke
-             out either side of the circle. -->
-        <g clip-path="url(#orbClip)">
-          <path id="flowFill" class="orb-fill" d="M 126 204 H 234 V 204 H 126 Z"/>
-          <line id="flowReserve" class="reserve" x1="126" y1="204" x2="234" y2="204"/>
-        </g>
-        <circle class="orb-ring" cx="180" cy="150" r="54"/>
-        <text id="flowSoc" class="orb-soc" x="180" y="152">–</text>
-        <text id="flowRemain" class="orb-sub" x="180" y="174">–</text>
-
-        <!-- sources -->
-        <text class="node-name" x="80" y="14">Grid</text>
-        <circle id="nAcIn" class="node n-acin" cx="80" cy="42" r="26"/>
-        <text id="flowAcIn" class="node-val" x="80" y="47">–</text>
-
-        <text class="node-name" x="280" y="14">Solar</text>
-        <circle id="nSolar" class="node n-solar" cx="280" cy="42" r="26"/>
-        <text id="flowSolar" class="node-val" x="280" y="47">–</text>
-
-        <!-- sinks -->
-        <circle id="nAcOut" class="node n-acout" cx="60" cy="262" r="26"/>
-        <text id="flowAcOut" class="node-val" x="60" y="267">–</text>
-        <text class="node-name" x="60" y="306">AC out</text>
-
-        <circle id="nDc" class="node n-dc" cx="180" cy="262" r="26"/>
-        <text id="flowDc" class="node-val" x="180" y="267">–</text>
-        <text class="node-name" x="180" y="306">12V DC</text>
-
-        <circle id="nUsb" class="node n-usb" cx="300" cy="262" r="26"/>
-        <text id="flowUsb" class="node-val" x="300" y="267">–</text>
-        <text class="node-name" x="300" y="306">USB</text>
-      </svg>
-
-      <div class="flow-strip">
-        <div class="fs"><span class="fs-k">Battery</span>
-          <span class="fs-v"><span id="soc">–</span><span class="unit">%</span></span></div>
-        <div class="fs"><span class="fs-k">Grid voltage</span>
-          <span class="fs-v" id="acInV">–</span></div>
+    <div class="hero" data-block="hero" id="hero">
+      <div class="hero-col" aria-hidden="true">
+        <div class="hero-level" id="heroLevel"></div>
+        <div class="hero-tick" id="tickLow"></div>
+        <div class="hero-tick" id="tickCut"></div>
       </div>
-
-      <div class="meter" id="battMeter">
-        <div class="meter-head">
-          <span class="meter-state" id="battState">–</span>
-          <span class="meter-val" id="netFlow">–</span>
-        </div>
-        <div class="meter-track">
-          <div class="meter-fill" id="netFill"></div>
-          <div class="meter-zero"></div>
-        </div>
-        <div class="meter-ends">
-          <span>drawing from battery</span><span>charging battery</span>
-        </div>
+      <div class="hero-body">
+        <span class="cap" id="heroCap">Charge</span>
+        <div class="hero-soc"><span id="heroSoc">–</span><small>%</small></div>
+        <p class="hero-title"><span class="sq"></span><span id="heroTitle">Connexion au pont…</span></p>
+        <p class="hero-text" id="heroText"></p>
       </div>
     </div>
 
-    <div class="dash-side">
-    <div class="card">
-      <h2>Port controls</h2>
-      <div class="controls">
-        <div class="ctl"><span class="name">AC output</span>
-          <span class="pstat" id="stAc"><span class="led unknown"></span>…</span>
-          <span class="ctl-actions">
-            <button data-out="ac" data-on="1" class="on" type="button">On</button>
-            <button data-out="ac" data-on="0" class="off" type="button">Off</button></span></div>
-        <div class="ctl"><span class="name">USB</span>
-          <span class="pstat" id="stUsb"><span class="led unknown"></span>…</span>
-          <span class="ctl-actions">
-            <button data-out="usb" data-on="1" class="on" type="button">On</button>
-            <button data-out="usb" data-on="0" class="off" type="button">Off</button></span></div>
-        <div class="ctl"><span class="name">12V DC</span>
-          <span class="pstat" id="stDc"><span class="led unknown"></span>…</span>
-          <span class="ctl-actions">
-            <button data-out="dc" data-on="1" class="on" type="button">On</button>
-            <button data-out="dc" data-on="0" class="off" type="button">Off</button></span></div>
-        <div class="ctl" id="eveCtl" hidden>
-          <span class="name">Eve outlet <span class="muted">(downstream)</span></span>
-          <span class="pstat" id="stEve"><span class="led unknown"></span>…</span>
-          <span class="ctl-actions">
-            <button data-out="eve" data-on="1" class="on" type="button">On</button>
-            <button data-out="eve" data-on="0" class="off" type="button">Off</button></span></div>
-        <div class="ctl" id="sbCtl" hidden>
-          <span class="name">Server power <span class="muted">(SwitchBot)</span></span>
-          <span class="ctl-actions"><button id="sbPress" class="on" type="button">Press</button></span></div>
-      </div>
-      <p id="controlNote" class="muted"></p>
-    </div>
+    <div class="tiles" data-block="tiles" id="tiles"></div>
 
-    <div class="card">
-      <h2>Auto-shutdown</h2>
-      <div class="ctl">
-        <span class="as-badge"><span class="led unknown" id="asLed"></span><span id="asState">…</span></span>
+    <div class="dv2-cols">
+    <div class="dv2-stack">
+
+    <section class="card" data-block="now">
+      <h2 class="lbl">En ce moment</h2>
+      <div id="nowRows"></div>
+      <p class="readout" id="nowText"></p>
+    </section>
+
+    <section class="card" data-block="servers">
+      <h2 class="lbl">Serveurs protégés</h2>
+      <div id="srvList"></div>
+      <p class="muted" id="srvEmpty" hidden>Aucun serveur déclaré. Ajoutez la clé
+        <code>servers:</code> dans la configuration du pont.</p>
+    </section>
+
+    <section class="card" data-block="autostop">
+      <h2 class="lbl">Arrêt automatique</h2>
+      <div class="scale" id="scale">
+        <div class="scale-track"></div>
+        <div class="scale-fill" id="scaleFill"></div>
+        <div class="scale-mk up" id="mkCut"></div>
+        <div class="scale-mk" id="mkLow"></div>
+        <div class="scale-mk" id="mkBack"></div>
+        <div class="scale-now" id="scaleNow"></div>
+      </div>
+      <div class="legend" id="scaleLegend"></div>
+    </section>
+
+    </div>
+    <div class="dv2-stack">
+
+    <section class="card" data-block="forecast" id="forecastCard" hidden>
+      <h2 class="lbl sun">Soleil prévu</h2>
+      <p class="storm" id="stormBanner" hidden></p>
+      <div class="days" id="fcDays"></div>
+      <div class="hrs" id="fcHours"></div>
+      <p class="readout sun" id="fcText"></p>
+    </section>
+
+    <section class="card" data-block="outputs">
+      <h2 class="lbl">Sorties de la batterie</h2>
+      <div class="out"><span class="n">Sortie AC</span>
+        <button class="sw" id="swAc" role="switch" aria-checked="false" aria-label="Sortie AC" data-out="ac" data-sw type="button"></button>
+        <span class="d" id="stAc">…</span></div>
+      <div class="out"><span class="n">Sortie USB</span>
+        <button class="sw" id="swUsb" role="switch" aria-checked="false" aria-label="Sortie USB" data-out="usb" data-sw type="button"></button>
+        <span class="d" id="stUsb">…</span></div>
+      <div class="out"><span class="n">Sortie 12 V</span>
+        <button class="sw" id="swDc" role="switch" aria-checked="false" aria-label="Sortie 12 V" data-out="dc" data-sw type="button"></button>
+        <span class="d" id="stDc">…</span></div>
+      <div class="ctl" id="eveCtl" hidden>
+        <span class="name">Prise Eve <span class="muted">(en aval)</span></span>
+        <span class="pstat" id="stEve"><span class="led unknown"></span>…</span>
         <span class="ctl-actions">
-          <button id="asOn" class="on" type="button">Enable</button>
-          <button id="asOff" class="off" type="button">Disable</button></span>
-      </div>
-      <p id="asDetail" class="muted"></p>
-      <a class="link" href="#/settings">Configure policy →</a>
+          <button data-out="eve" data-on="1" class="on" type="button">On</button>
+          <button data-out="eve" data-on="0" class="off" type="button">Off</button></span></div>
+      <div class="ctl" id="sbCtl" hidden>
+        <span class="name">Bouton du serveur <span class="muted">(SwitchBot)</span></span>
+        <span class="ctl-actions"><button id="sbPress" class="on" type="button">Appuyer</button></span></div>
+      <p id="controlNote" class="muted"></p>
+    </section>
+
+    <section class="card" data-block="log">
+      <h2 class="lbl">Derniers événements</h2>
+      <div id="evList"></div>
+      <p class="muted" id="evEmpty" hidden>Rien à signaler depuis le démarrage du pont.</p>
+    </section>
+
     </div>
     </div>
     </div>
   </section>
+  <!-- /dashboard -->
 
   <!-- ---------------------------------------------------------------- -->
   <section data-view="history" hidden>
@@ -319,6 +293,28 @@
     <menu>
       <button value="cancel" class="ghost" type="submit">Cancel</button>
       <button id="tokenSave" value="save" class="primary" type="submit">Unlock</button>
+    </menu>
+  </form>
+</dialog>
+
+<aside class="panel" id="srvPanel" aria-label="Détail du serveur" aria-hidden="true">
+  <button class="ghost" id="srvPanelClose" type="button">Fermer</button>
+  <span class="cap">Serveur</span>
+  <h3 id="srvPName"></h3>
+  <p id="srvPState" class="cap"></p>
+  <dl id="srvPDl"></dl>
+</aside>
+
+<dialog id="cutDialog">
+  <form method="dialog">
+    <span class="cap crit">Action immédiate</span>
+    <h3 id="cutTitle">Couper la sortie AC ?</h3>
+    <p class="muted" id="cutLead"></p>
+    <ul id="cutList"></ul>
+    <label class="inline"><input type="checkbox" id="cutAck"> <span id="cutAckText">J'ai compris</span></label>
+    <menu>
+      <button value="cancel" class="ghost" type="submit">Annuler</button>
+      <button id="cutOk" value="ok" class="danger" type="submit" disabled>Couper</button>
     </menu>
   </form>
 </dialog>
