@@ -1,4 +1,4 @@
-"""Daemon: poll the DELTA 3 over BLE and keep the NUT dummy-ups file fresh."""
+"""Daemon: poll the power station over BLE and keep the NUT dummy-ups file fresh."""
 
 from __future__ import annotations
 
@@ -15,21 +15,30 @@ import structlog
 
 # ``db`` is safe to import eagerly: asyncpg is only referenced under TYPE_CHECKING,
 # so this pulls in the shared bucket arithmetic without the optional dependency.
-from . import db, delta3, pricing, settings_store, weather
+from . import db, devices, pricing, settings_store, weather
 from .autoshutdown import AutoShutdownController, EveIdleConfirmer, ShutdownAction
 from .ble_client import EcoFlowBLE
 from .config import Config, load_config
-from .delta3 import DeviceState
+from .devices import OUTPUT_KINDS, DeviceDriver
 from .eve_outlet import EveOutlet
-from .nut_writer import NutWriter
+from .nut_writer import NutWriter, derive_status
 from .settings_store import SettingsStore
+from .state import DeviceState
 from .switchbot import SwitchBot
 
 log = structlog.get_logger(__name__)
 
-# If no successful BLE read happens within this window, exit so the supervisor
-# (systemd / Docker) restarts us from a clean state.
+# How long telemetry may go quiet before the watchdog intervenes.
 WATCHDOG_TIMEOUT_SECONDS = 120
+# How often the watchdog looks.
+WATCHDOG_TICK_SECONDS = 5
+# Consecutive in-process reconnects to try before handing the problem to the
+# supervisor (systemd / Docker) for a restart from a clean state.
+WATCHDOG_MAX_RECOVERIES = 3
+# Ticks to wait after forcing a reconnect before judging whether it worked. A
+# cold reconnect is a scan plus a handshake -- tens of seconds -- and tearing
+# that down half-way would cause the very failure it is meant to repair.
+WATCHDOG_RECOVERY_HOLD_TICKS = 18
 # How often the retention window is applied. Deleting rows is cheap next to the
 # cost of scanning for them, so there is no reason to do it often.
 PRUNE_INTERVAL_SECONDS = 6 * 3600
@@ -40,14 +49,6 @@ def seed_state() -> DeviceState:
     return DeviceState(
         soc_percent=100, ac_input_present=True, ac_input_watts=100, ac_output_watts=0
     )
-
-
-# Output command builders shared by the control socket and the auto-shutdown path.
-OUTPUT_BUILDERS = {
-    "ac": delta3.set_ac_enabled_packet,
-    "usb": delta3.set_usb_enabled_packet,
-    "dc": delta3.set_dc_enabled_packet,
-}
 
 
 def parse_set_command(line: str) -> tuple[str, str] | None:
@@ -66,11 +67,7 @@ def parse_control_command(line: str) -> tuple[str, bool]:
     Raises ValueError on anything that is not ``<ac|usb|dc> <on|off>``.
     """
     parts = line.strip().lower().split()
-    if (
-        len(parts) != 2
-        or parts[0] not in OUTPUT_BUILDERS
-        or parts[1] not in ("on", "off")
-    ):
+    if len(parts) != 2 or parts[0] not in OUTPUT_KINDS or parts[1] not in ("on", "off"):
         raise ValueError("usage: <ac|usb|dc> <on|off>")
     return parts[0], parts[1] == "on"
 
@@ -102,6 +99,8 @@ class Daemon:
         # Overlay any persisted live-edited settings before building subsystems.
         self._settings = SettingsStore(config.settings_file)
         self._settings.load_into(config)
+        # Protocol driver for the configured model; raises on an unknown model.
+        self._driver: DeviceDriver = devices.get_driver(config.ecoflow.model)
         self._writer = NutWriter(config.nut)
         self._stop = asyncio.Event()
         self._last_write_monotonic = time.monotonic()
@@ -129,9 +128,15 @@ class Daemon:
         self._latest_status: str = "OB"
         self._latest_runtime: int = 0
         self._latest_update_monotonic: float = 0.0
-        # Optional subsystems (web UI / Postgres), created in run() when enabled.
+        # What the BLE link is doing right now, for the dashboard. Without this
+        # a four-second reconnect and a device that is genuinely gone both
+        # render as "awaiting device", which is no way to tell them apart.
+        self._link_state = "starting"
+        self._link_error: str | None = None
+        # Optional subsystems (web UI / Postgres / MQTT), created in run().
         self._web: object | None = None
         self._store: object | None = None
+        self._mqtt: object | None = None
         self._bg_tasks: set[asyncio.Task[None]] = set()
         # Storm mode. State is persisted so a restart mid-storm stays in storm.
         self._weather = weather.WeatherGuard(config.weather)
@@ -142,6 +147,8 @@ class Daemon:
         self._weather_apply_error: str = ""
         self._weather_last_send = -1e9
         self._weather_wake = asyncio.Event()
+        # Latest solar forecast, refreshed by the weather loop (see weather.py).
+        self._solar_forecast: dict[str, object] | None = None
 
     def request_stop(self, *_: object) -> None:
         log.info("daemon.stop_requested")
@@ -155,6 +162,7 @@ class Daemon:
 
         await self._start_store()
         await self._start_web()
+        await self._start_mqtt()
         control = await self._start_control_server()
         watchdog = asyncio.create_task(self._watchdog())
         pruner = asyncio.create_task(self._prune_loop())
@@ -168,10 +176,14 @@ class Daemon:
                     on_state=self._on_state,
                 )
                 try:
+                    self._link_state = "connecting"
                     await client.connect()
+                    self._link_state = "authenticating"
                     if not await client.wait_authenticated(timeout=30):
                         raise TimeoutError("authentication/first-read timed out")
                     log.info("daemon.connected")
+                    self._link_state = "connected"
+                    self._link_error = None
                     backoff = 1.0
                     self._active_client = client
                     # A profile change made while disconnected is sent now.
@@ -180,6 +192,8 @@ class Daemon:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    self._link_state = "error"
+                    self._link_error = str(exc)
                     log.error(
                         "daemon.connection_error",
                         error=str(exc),
@@ -193,6 +207,8 @@ class Daemon:
                 if self._stop.is_set():
                     break
                 backoff = min(backoff * 2, self._config.ble.reconnect_backoff_max_seconds)
+                if self._link_state != "error":
+                    self._link_state = "reconnecting"
                 log.info("daemon.reconnect_wait", seconds=round(backoff, 1))
                 await self._sleep_or_stop(backoff)
         finally:
@@ -202,6 +218,7 @@ class Daemon:
             if control is not None:
                 control.close()
             self._remove_control_socket()
+            await self._stop_mqtt()
             await self._stop_web()
             await self._stop_store()
         return 0
@@ -233,6 +250,35 @@ class Daemon:
             log.error("db.start_failed", error=str(exc), error_type=type(exc).__name__)
             self._store = None
 
+    async def _start_mqtt(self) -> None:
+        """Bring up the MQTT publisher. Never fatal: the broker is a consumer,
+        not a dependency, so a bad host must not stop NUT being served."""
+        cfg = self._config.mqtt
+        if not cfg.enabled:
+            return
+        try:
+            from .mqtt import MqttPublisher
+
+            publisher = MqttPublisher(
+                cfg,
+                device_model=self._config.nut.static_values.model,
+                device_serial=self._config.nut.static_values.serial,
+                control=self.control_output,
+            )
+            await publisher.start()
+            self._mqtt = publisher
+        except Exception as exc:  # noqa: BLE001
+            log.error("mqtt.start_failed", error=str(exc), error_type=type(exc).__name__)
+            self._mqtt = None
+
+    async def _stop_mqtt(self) -> None:
+        if self._mqtt is not None:
+            try:
+                await self._mqtt.stop()  # type: ignore[attr-defined]
+            except Exception as exc:  # noqa: BLE001
+                log.warning("mqtt.stop_failed", error=str(exc))
+            self._mqtt = None
+
     async def _stop_store(self) -> None:
         if self._store is not None:
             try:
@@ -260,6 +306,9 @@ class Daemon:
                 eve_control=self.control_eve if self._eve is not None else None,
                 switchbot_press=(
                     self.control_switchbot if self._switchbot is not None else None
+                ),
+                solar_forecast=(
+                    self._solar_forecast_view if self._config.weather.enabled else None
                 ),
             )
             await web.start()
@@ -296,7 +345,25 @@ class Daemon:
         # polling off the device's cadence rather than guessing.
         common: dict[str, object] = {
             "server_time": time.time(),
+            # How often a new reading actually appears. This is the number the
+            # UI must pace itself against: poll_interval_seconds below is the
+            # BLE *link watchdog* tick and says nothing about telemetry rate, so
+            # pacing off it showed 2-second-old data on a 5-second refresh --
+            # and would have looked outright dead to anyone who set the
+            # watchdog to the minute-scale value its name invites.
+            "publish_interval_seconds": self._config.nut.min_write_interval_seconds,
             "poll_interval_seconds": self._config.ecoflow.poll_interval_seconds,
+            # The bridge drives several models, so the UI names the configured
+            # one rather than hardcoding a device the user may not own.
+            "device_model": self._config.nut.static_values.model,
+            # Full scale for the charge/discharge meter. Without it the UI has
+            # to guess, and a guess that suits a 2400 W station makes a 300 W
+            # one look permanently idle.
+            "rated_watts": self._config.nut.realpower_nominal,
+            # So the UI can say what it is waiting for rather than just that it
+            # is waiting.
+            "link_state": self._link_state,
+            "link_error": self._link_error,
         }
         if self._config.weather.enabled:
             common["weather"] = self._weather_status()
@@ -312,6 +379,9 @@ class Daemon:
             **eve,
             "soc_percent": s.soc_percent,
             "ac_input_watts": s.ac_input_watts,
+            "ac_input_voltage": s.ac_input_voltage,
+            "solar_input_watts": s.solar_input_watts,
+            "battery_watts": s.battery_watts,
             "ac_output_watts": s.ac_output_watts,
             "usb_output_watts": s.usb_output_watts,
             "usbc_output_watts": s.usbc_output_watts,
@@ -375,17 +445,17 @@ class Daemon:
         return summary
 
     def _device_settings(self) -> dict[str, object]:
-        """Last values the DELTA 3 reported for its own settings, form-keyed."""
+        """Last values the device reported for its own settings, form-keyed."""
         reported = self._latest_state.settings if self._latest_state else {}
         return {
             settings_store.DEVICE_PREFIX + s.key: reported.get(s.key)
-            for s in delta3.DEVICE_SETTINGS
+            for s in self._driver.settings
         }
 
     def _get_settings(self) -> dict[str, object]:
         """Editable-settings schema + current values for the UI form."""
         return {
-            "fields": settings_store.schema(),
+            "fields": settings_store.schema(self._driver.settings),
             "values": {
                 **settings_store.current_values(self._config),
                 **self._device_settings(),
@@ -395,24 +465,20 @@ class Daemon:
     async def _update_settings(self, updates: dict[str, object]) -> dict[str, object]:
         """Validate + apply edited settings live, persist, and echo new values.
 
-        ``device.*`` keys are the DELTA 3's own settings: they are sent to the
-        unit rather than stored, and the form reads them back from telemetry.
+        ``device.*`` keys are the power station's own settings: they are sent to
+        the unit rather than stored, and the form reads them back from telemetry.
         """
+        prefix = settings_store.DEVICE_PREFIX
         device = {
-            k.removeprefix(settings_store.DEVICE_PREFIX): v
-            for k, v in updates.items()
-            if k.startswith(settings_store.DEVICE_PREFIX)
+            k.removeprefix(prefix): v for k, v in updates.items() if k.startswith(prefix)
         }
-        updates = {
-            k: v
-            for k, v in updates.items()
-            if not k.startswith(settings_store.DEVICE_PREFIX)
-        }
+        updates = {k: v for k, v in updates.items() if not k.startswith(prefix)}
+        state = self._latest_state or DeviceState()
         for key, value in device.items():  # validate all before sending any
             try:
-                delta3.setting_packet(key, value)
+                self._driver.setting_packet(key, value, state)
             except ValueError as exc:
-                raise ValueError(settings_store.DEVICE_PREFIX + str(exc)) from None
+                raise ValueError(prefix + str(exc)) from None
         changed = settings_store.apply_updates(self._config, updates)  # raises ValueError
         if any(k.startswith("auto_shutdown.") for k in changed):
             # Rebuild the controller so the new policy (and its reset state) applies.
@@ -425,14 +491,14 @@ class Daemon:
             self._weather_wake.set()
         for key, value in device.items():
             await self.control_device_setting(key, value)  # RuntimeError if offline
-            changed.append(settings_store.DEVICE_PREFIX + key)
+            changed.append(prefix + key)
             await asyncio.sleep(0.3)
         return {
             "values": {
                 **settings_store.current_values(self._config),
                 **self._device_settings(),
                 # Echo what was just sent; telemetry confirms it a moment later.
-                **{settings_store.DEVICE_PREFIX + k: v for k, v in device.items()},
+                **{prefix + k: v for k, v in device.items()},
             },
             "changed": changed,
         }
@@ -460,21 +526,22 @@ class Daemon:
 
     async def control_output(self, kind: str, enabled: bool) -> str:
         """Send an output toggle over the live BLE connection. Raises on failure."""
-        if kind not in OUTPUT_BUILDERS:
+        if kind not in OUTPUT_KINDS:
             raise ValueError(f"unknown output: {kind}")
         client = self._active_client
         if client is None or not client.is_connected:
             raise RuntimeError("not connected to device")
-        await client.send_command_packet(OUTPUT_BUILDERS[kind](enabled))
+        await client.send_command_packet(self._driver.output_packet(kind, enabled))
         log.info("control.command", output=kind, enabled=enabled)
         return f"{kind} {'on' if enabled else 'off'}"
 
     async def control_device_setting(self, key: str, value: object) -> str:
-        """Send one DELTA 3 setting over the live BLE connection. Raises on failure.
+        """Send one device setting over the live BLE connection. Raises on failure.
 
         ValueError for a bad key/value, RuntimeError when disconnected.
         """
-        packet = delta3.setting_packet(key, value)
+        state = self._latest_state or DeviceState()
+        packet = self._driver.setting_packet(key, value, state)
         client = self._active_client
         if client is None or not client.is_connected:
             raise RuntimeError("not connected to device")
@@ -582,15 +649,39 @@ class Daemon:
     def _on_state(self, state: DeviceState) -> None:
         if not state.is_complete:
             return
-        variables = self._writer.write(state)
         now = time.monotonic()
-        self._last_write_monotonic = now
-        status = variables.get("ups.status", "OB")
-        # Snapshot the latest values for the web UI and Postgres logger.
+        # Always keep the dashboard's snapshot live: it is just a reference.
         self._latest_state = state
+
+        # Rewriting the NUT file on every frame pegged a Pi Zero near 80% CPU
+        # against a DELTA 2 generation device, which streams several subsystem
+        # heartbeats per second where the DELTA 3 sends one periodic frame --
+        # dozens of atomic file rewrites a second, for data NUT re-reads every
+        # two. (poll_interval_seconds is the BLE link watchdog, not this.)
+        status = derive_status(state, self._config.nut)
+        interval = max(0.0, self._config.nut.min_write_interval_seconds)
+        due = now - self._last_write_monotonic >= interval
+        # A status change is never delayed: an outage must reach NUT clients at
+        # once, not up to an interval later.
+        if not due and status == self._latest_status:
+            return
+
+        variables = self._writer.write(state)
+        self._last_write_monotonic = now
+        status = variables.get("ups.status", status)
+        # Snapshot the latest values for the web UI and Postgres logger.
         self._latest_status = status
         self._latest_runtime = int(variables.get("battery.runtime", "0"))
         self._latest_update_monotonic = now
+        # Push to any open dashboard before touching the store: the browser is
+        # waiting on this, and a slow disk should not delay it. publish() never
+        # blocks -- a client that cannot keep up drops frames instead.
+        if self._web is not None and self._web.has_listeners:  # type: ignore[attr-defined]
+            self._web.publish(self._web_state())  # type: ignore[attr-defined]
+        if self._mqtt is not None:
+            # Records the snapshot only; the publisher's own task does the
+            # writing, so a slow broker never reaches the decode path.
+            self._mqtt.publish(self._web_state())  # type: ignore[attr-defined]
         if self._store is not None:
             self._record_sample(state, status, self._latest_runtime)
         log.info(
@@ -677,11 +768,11 @@ class Daemon:
         client = self._active_client
         packets = []
         if cfg.cut_ac:
-            packets.append(delta3.set_ac_enabled_packet(enabled))
+            packets.append(self._driver.output_packet("ac", enabled))
         if cfg.cut_usb:
-            packets.append(delta3.set_usb_enabled_packet(enabled))
+            packets.append(self._driver.output_packet("usb", enabled))
         if cfg.cut_dc:
-            packets.append(delta3.set_dc_enabled_packet(enabled))
+            packets.append(self._driver.output_packet("dc", enabled))
         if packets and client is None:
             log.error("auto_shutdown.no_client", note="cannot send EcoFlow command")
 
@@ -808,12 +899,15 @@ class Daemon:
         with contextlib.suppress(asyncio.CancelledError):
             await task
 
-    # -- storm mode --------------------------------------------------------- #
+    # -- storm mode and solar forecast -------------------------------------- #
     def _weather_status(self) -> dict[str, object]:
         status = self._weather.status()
         status["applied"] = self._weather_applied == self._weather.targets()
         status["apply_error"] = self._weather_apply_error
         return status
+
+    def _solar_forecast_view(self) -> dict[str, object] | None:
+        return self._solar_forecast
 
     async def _weather_loop(self) -> None:
         """Poll the weather sources and keep the device on the right profile."""
@@ -822,11 +916,13 @@ class Daemon:
             cfg = self._config.weather
             if cfg.enabled and time.monotonic() >= next_check:
                 next_check = time.monotonic() + max(5, cfg.poll_interval_minutes) * 60
-                results = await asyncio.to_thread(weather.check_sources, cfg)
-                for r in results:
+                check = await asyncio.to_thread(weather.check_sources, cfg)
+                for r in check.results:
                     if not r.ok:
                         log.warning("weather.source_failed", source=r.name, error=r.error)
-                self._weather.observe(results, time.time())
+                if check.solar is not None:
+                    self._solar_forecast = check.solar
+                self._weather.observe(check.results, time.time())
                 await asyncio.to_thread(weather.save_state, cfg.state_file, self._weather)
             if cfg.enabled:
                 await self._apply_weather_profile()
@@ -839,6 +935,7 @@ class Daemon:
     async def _apply_weather_profile(self) -> None:
         targets = self._weather.targets()
         max_soc, ac_watts = targets
+        keys = {s.key for s in self._driver.settings}
         # The unit reports its settings back: if the limit was changed behind
         # our back (EcoFlow app, screen), send ours again.
         reported = self._latest_state.settings if self._latest_state else {}
@@ -853,7 +950,7 @@ class Daemon:
             return
         self._weather_last_send = time.monotonic()
         sends: list[tuple[str, int]] = [("max_charge_percent", max_soc)]
-        if ac_watts is not None:
+        if ac_watts is not None and "ac_charge_watts" in keys:
             sends.append(("ac_charge_watts", ac_watts))
         try:
             for key, value in sends:
@@ -888,14 +985,77 @@ class Daemon:
             await self._sleep_or_stop(PRUNE_INTERVAL_SECONDS)
 
     async def _watchdog(self) -> None:
+        """Recover a link that has gone quiet -- in-process first.
+
+        A stalled BLE stream used to exit the process and let the supervisor
+        start us over. That works, but it is the most expensive repair
+        available: ten seconds of restart backoff, a cold scan, a fresh
+        handshake, and every accumulated reading discarded -- to fix a fault
+        that dropping and re-establishing the link fixes on its own. Worse, the
+        restart races the device: a station that has just lost its one client
+        needs a moment to advertise again, and a process that exits and
+        immediately rescans tends to miss that window and report the device
+        missing entirely.
+
+        So reconnect first, and keep the hard exit for what reconnecting cannot
+        fix -- a wedged adapter, where only a clean process (or a clean host)
+        will do.
+        """
+        recoveries = 0
+        hold = 0
         while not self._stop.is_set():
-            await asyncio.sleep(5)
+            await asyncio.sleep(WATCHDOG_TICK_SECONDS)
             stale = time.monotonic() - self._last_write_monotonic
-            if stale > WATCHDOG_TIMEOUT_SECONDS:
-                log.critical("daemon.watchdog_timeout", stale_seconds=round(stale))
+            if stale <= WATCHDOG_TIMEOUT_SECONDS:
+                # Telemetry is flowing; whatever we last did, it worked.
+                recoveries = 0
+                hold = 0
+                continue
+            if hold > 0:
+                # A reconnect is in flight. Give it room.
+                hold -= 1
+                continue
+            recoveries += 1
+            if recoveries > WATCHDOG_MAX_RECOVERIES:
+                log.critical(
+                    "daemon.watchdog_timeout",
+                    stale_seconds=round(stale),
+                    recoveries=recoveries - 1,
+                )
                 self._stop.set()
+                await self._release_link()
                 # Hard-exit so the supervisor restarts us.
                 sys.exit(70)
+            log.warning(
+                "daemon.watchdog_reconnect",
+                stale_seconds=round(stale),
+                attempt=recoveries,
+                of=WATCHDOG_MAX_RECOVERIES,
+            )
+            # Dropping the link is the whole intervention: the poll loop sees
+            # the connection go, returns, and the run loop reconnects.
+            await self._release_link()
+            hold = WATCHDOG_RECOVERY_HOLD_TICKS
+
+    async def _release_link(self) -> None:
+        """Tear the BLE link down, whether we are retrying or exiting.
+
+        Dropping it without this -- and in particular exiting without it --
+        leaves BlueZ holding the connection. The device, which accepts one
+        client at a time, then believes it still has one, so it stops
+        advertising and becomes invisible to every scanner on the host, not
+        just to us. Nothing can reach it again until it is power-cycled, which
+        is a miserable failure mode for a watchdog whose whole job is to
+        recover unattended.
+        """
+        client = self._active_client
+        if client is None:
+            return
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=5)
+            log.info("daemon.link_released")
+        except Exception as exc:  # noqa: BLE001 - recovering regardless
+            log.warning("daemon.link_release_failed", error=str(exc))
 
     async def _sleep_or_stop(self, seconds: float) -> None:
         try:

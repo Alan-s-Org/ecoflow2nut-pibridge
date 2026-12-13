@@ -7,8 +7,8 @@
  */
 
 import {
-  api, applyTheme, autoStore, el, els, fmtAgo, getRefresh, getTheme,
-  healthStore, resolveRefreshMs, setToken, stateStore, toast,
+  api, applyTheme, autoStore, BASE, el, els, fmtAgo, getRefresh, getTheme,
+  getToken, healthStore, resolveRefreshMs, setToken, stateStore, toast,
 } from "./core.js";
 import {
   applyControlLock, control, dashboard, energy, history, settings,
@@ -18,6 +18,9 @@ import {
 const VIEWS = { dashboard, history, energy, settings };
 const DEFAULT_VIEW = "dashboard";
 const MAX_BACKOFF_MS = 30000;
+// How often to poll for the things the push stream does not carry, once it is
+// live. Auto-shutdown state changes on human timescales.
+const IDLE_POLL_MS = 10000;
 
 let current = null;
 let currentName = null;
@@ -78,7 +81,18 @@ let backoff = 1;
 let inFlight = false;
 
 function baseInterval() {
-  return resolveRefreshMs(getRefresh(), stateStore.get()?.poll_interval_seconds);
+  return resolveRefreshMs(getRefresh(), publishSeconds());
+}
+
+/** How often the bridge actually publishes a new reading.
+ *
+ * Falls back to poll_interval_seconds only for a server too old to send the
+ * real cadence -- that field is the BLE link watchdog tick, and pacing the UI
+ * off it is what made a live dashboard look stale.
+ */
+function publishSeconds() {
+  const s = stateStore.get();
+  return s?.publish_interval_seconds ?? s?.poll_interval_seconds;
 }
 
 async function tick() {
@@ -104,13 +118,78 @@ async function tick() {
 
 function schedule(delay) {
   clearTimeout(timer);
+  // While the push stream is live, state arrives on its own. Keep a slow poll
+  // only for what the stream does not carry (auto-shutdown), and let the timer
+  // lapse entirely on views that need nothing else.
+  if (events && events.readyState !== EventSource.CLOSED) {
+    if (!current?.needs?.includes("auto")) return;
+    timer = setTimeout(tick, delay ?? IDLE_POLL_MS);
+    return;
+  }
   const wait = delay ?? Math.min(baseInterval() * backoff, MAX_BACKOFF_MS);
   timer = setTimeout(tick, wait);
 }
 
 // ---------------------------------------------------------------------- //
+// Push stream
+// ---------------------------------------------------------------------- //
+
+let events = null;
+
+/** Subscribe to /api/events, so telemetry arrives when the device sends it.
+ *
+ * Polling stays as the fallback: EventSource cannot carry an auth header, so a
+ * bridge with require_auth_for_read needs the token on the query string, and
+ * any transport that will not open simply leaves the poll scheduler running.
+ */
+function openEventStream() {
+  if (!window.EventSource || events) return;
+  const token = getToken();
+  const url = BASE + "api/events" + (token ? `?token=${encodeURIComponent(token)}` : "");
+  try {
+    events = new EventSource(url);
+  } catch {
+    return;                              // fall back to polling
+  }
+  events.onmessage = e => {
+    try {
+      stateStore.set(JSON.parse(e.data));
+    } catch {
+      return;                            // a malformed frame is not a failure
+    }
+    healthStore.set({ ok: true, reason: "" });
+    document.body.classList.remove("booting");
+    backoff = 1;
+  };
+  events.onopen = () => schedule();      // stand the fast poll down
+  events.onerror = () => {
+    // EventSource reconnects on its own; resume polling meanwhile so a stream
+    // that never comes back does not leave the dashboard frozen.
+    if (events.readyState === EventSource.CLOSED) { events = null; }
+    schedule(0);
+  };
+}
+
+function reopenEventStream() {
+  events?.close();
+  events = null;
+  openEventStream();
+  schedule(0);
+}
+
+// ---------------------------------------------------------------------- //
 // Freshness pill
 // ---------------------------------------------------------------------- //
+
+/** What the bridge is doing while it has no telemetry yet: label, tooltip. */
+const LINK_STATES = {
+  starting: ["starting up", "The bridge is coming up."],
+  connecting: ["connecting…", "Scanning for the device and opening the link."],
+  authenticating: ["authenticating…", "Connected; completing the handshake."],
+  connected: ["waiting for data", "Connected and authenticated; no frame decoded yet."],
+  reconnecting: ["reconnecting…", "The link dropped. Backing off before retrying."],
+  error: ["link error", "The last connection attempt failed."],
+};
 
 function renderFreshness() {
   const chip = el("#freshness");
@@ -127,12 +206,26 @@ function renderFreshness() {
     chip.title = health.reason;
     return;
   }
-  const age = s?.updated_seconds_ago;
-  const staleAfter = Math.max(15, (s?.poll_interval_seconds ?? 5) * 3);
-  if (age == null) {
+  if (!s) {
+    // No payload yet -- that says nothing about the device, only that we have
+    // not heard from the bridge. Claiming the bridge is "starting up" here is a
+    // guess, and a wrong one whenever the page simply loaded before its first
+    // response landed.
     chip.classList.add("warn");
-    text.textContent = "awaiting device";
-    chip.title = "The bridge is up but has not decoded a frame yet.";
+    text.textContent = "connecting";
+    chip.title = "Waiting for the first response from the bridge.";
+    return;
+  }
+  const age = s?.updated_seconds_ago;
+  const staleAfter = Math.max(15, (publishSeconds() ?? 5) * 3);
+  if (age == null) {
+    // Say what it is waiting for. A four-second reconnect and a device that is
+    // genuinely gone are the same three words otherwise, which is exactly the
+    // ambiguity that makes a healthy link look flaky.
+    const [label, note] = LINK_STATES[s?.link_state] ?? LINK_STATES.starting;
+    chip.classList.add(s?.link_state === "error" ? "bad" : "warn");
+    text.textContent = label;
+    chip.title = s?.link_error || note;
   } else if (age > staleAfter) {
     chip.classList.add("warn");
     text.textContent = `BLE stale · ${fmtAgo(age)}`;
@@ -181,6 +274,10 @@ async function submitToken(event) {
     dialog.close();
     toast("Controls unlocked", "ok");
     applyControlLock();
+    // The stream carries the token in its URL, so it has to be reopened with
+    // the new one -- otherwise a bridge with require_auth_for_read keeps
+    // refusing the old stream while every other request now succeeds.
+    reopenEventStream();
     if (currentName === "settings") settings.load();
   } catch (err) {
     setToken("", false);
@@ -213,6 +310,7 @@ function wireGlobals() {
   el("#tokenClear").addEventListener("click", () => {
     setToken("", false);
     applyControlLock();
+    reopenEventStream();
     toast("Token cleared", "info");
   });
   el("#tokenDialog").querySelector("form").addEventListener("submit", submitToken);
@@ -237,10 +335,16 @@ function wireGlobals() {
   // Backgrounded tabs stop polling entirely and refresh the moment they return.
   // pageshow covers iOS restoring from the back-forward cache.
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) clearTimeout(timer);
-    else schedule(0);
+    if (document.hidden) {
+      clearTimeout(timer);
+      // Hold the socket open: a backgrounded tab that drops it pays a full
+      // reconnect on return, and the server drops frames rather than queueing.
+      return;
+    }
+    openEventStream();
+    schedule(0);
   });
-  window.addEventListener("pageshow", () => schedule(0));
+  window.addEventListener("pageshow", () => { openEventStream(); schedule(0); });
 
   window.addEventListener("beforeunload", e => {
     if (currentName === "settings" && settings.isDirty()) e.preventDefault();
@@ -269,4 +373,5 @@ healthStore.subscribe(renderFreshness);
 applyTheme(getTheme());
 wireGlobals();
 window.addEventListener("hashchange", onHashChange);
+openEventStream();
 navigate(routeName());

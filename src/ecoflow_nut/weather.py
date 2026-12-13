@@ -26,6 +26,7 @@ import math
 import time
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
@@ -125,38 +126,124 @@ def parse_nhc(data: Any, lat: float, lon: float, radius_km: float) -> list[str]:
     return reasons
 
 
+def _local_label(epoch: float, offset: int) -> str:
+    """'14/12 15h' in the site's local time."""
+    when = datetime.fromtimestamp(epoch + offset, tz=UTC)
+    return when.strftime("%d/%m %Hh")
+
+
 def parse_open_meteo(
-    data: Any, *, gust_threshold_kmh: float | None, thunderstorms: bool
+    data: Any,
+    *,
+    now: float,
+    forecast_hours: int,
+    gust_threshold_kmh: float | None,
+    thunderstorms: bool,
 ) -> list[str]:
-    """Thunderstorm / strong-gust hours in an Open-Meteo hourly forecast."""
+    """Thunderstorm / strong-gust hours in the next ``forecast_hours``."""
     hourly = data.get("hourly") if isinstance(data, dict) else None
     if not isinstance(hourly, dict):
         raise ValueError("Open-Meteo: no hourly block")
-    times = hourly.get("time") or []
-    codes = hourly.get("weather_code") or []
-    gusts = hourly.get("wind_gusts_10m") or []
-    reasons: list[str] = []
-    storm_hours = [
-        t
-        for t, c in zip(times, codes, strict=False)
-        if c is not None and int(c) in THUNDERSTORM_CODES
+    offset = int(data.get("utc_offset_seconds") or 0)
+    horizon = now + forecast_hours * 3600
+    rows = [
+        (t, c, g)
+        for t, c, g in zip(
+            hourly.get("time") or [],
+            hourly.get("weather_code") or [],
+            hourly.get("wind_gusts_10m") or [],
+            strict=False,
+        )
+        if isinstance(t, int | float) and now - 3600 <= t <= horizon
     ]
-    if thunderstorms and storm_hours:
-        reasons.append(f"Open-Meteo : orage prévu ({storm_hours[0]} UTC)")
+    reasons: list[str] = []
+    storms = [t for t, c, _ in rows if c is not None and int(c) in THUNDERSTORM_CODES]
+    if thunderstorms and storms:
+        reasons.append(f"Open-Meteo : orage prévu ({_local_label(storms[0], offset)})")
     if gust_threshold_kmh is not None:
-        valid = [(t, g) for t, g in zip(times, gusts, strict=False) if g is not None]
-        if valid:
-            t_max, g_max = max(valid, key=lambda tg: tg[1])
+        gusts = [(t, g) for t, _, g in rows if g is not None]
+        if gusts:
+            t_max, g_max = max(gusts, key=lambda tg: tg[1])
             if g_max >= gust_threshold_kmh:
-                reasons.append(f"Open-Meteo : rafales {round(g_max)} km/h ({t_max} UTC)")
+                label = _local_label(t_max, offset)
+                reasons.append(f"Open-Meteo : rafales {round(g_max)} km/h ({label})")
     return reasons
 
 
-def open_meteo_url(lat: float, lon: float, hours: int) -> str:
+def parse_solar(data: Any, cfg: WeatherGuardConfig, now: float) -> dict[str, Any]:
+    """The dashboard's solar forecast, from the same Open-Meteo response.
+
+    ``pv_w`` = tilted irradiance (W/m²) / 1000 x kWp x performance ratio, so it
+    is null throughout when no ``solar_kwp`` is configured. ``sun_hours`` comes
+    from Open-Meteo's ``sunshine_duration`` and needs no panel data.
+    """
+    hourly = data.get("hourly") if isinstance(data, dict) else None
+    daily = data.get("daily") if isinstance(data, dict) else None
+    if not isinstance(hourly, dict):
+        raise ValueError("Open-Meteo: no hourly block")
+    offset = int(data.get("utc_offset_seconds") or 0)
+    kwp = cfg.solar_kwp
+
+    def pv_watts(irradiance: Any) -> float | None:
+        if kwp is None or irradiance is None:
+            return None
+        # W/m² x kWp gives watts directly (STC is 1000 W/m² for 1000 W/kWp).
+        return round(float(irradiance) * kwp * cfg.solar_performance_ratio)
+
+    pairs = list(
+        zip(
+            hourly.get("time") or [],
+            hourly.get("global_tilted_irradiance") or [],
+            strict=False,
+        )
+    )
+    start = now - now % 3600
+    hours = [
+        {"t": int(t), "pv_w": pv_watts(gti)}
+        for t, gti in pairs
+        if isinstance(t, int | float) and start <= t < start + 48 * 3600
+    ]
+
+    days: list[dict[str, Any]] = []
+    if isinstance(daily, dict):
+        for t, sun in zip(
+            daily.get("time") or [], daily.get("sunshine_duration") or [], strict=False
+        ):
+            if not isinstance(t, int | float):
+                continue
+            # Daily timestamps are local midnight; hourly energy is summed over
+            # that local day (each hourly value covers the hour before it).
+            day_hours = [pv_watts(g) for h, g in pairs if t < h <= t + 86400]
+            known = [w for w in day_hours if w is not None]
+            days.append(
+                {
+                    "date": datetime.fromtimestamp(t + offset, tz=UTC).date().isoformat(),
+                    "pv_kwh": round(sum(known) / 1000, 2) if known else None,
+                    "sun_hours": round(float(sun) / 3600, 1) if sun is not None else None,
+                }
+            )
+    return {
+        "updated": int(now),
+        "source": "open-meteo",
+        "hours": hours,
+        "days": days[:3],
+        "assumptions": {
+            "kwp": kwp,
+            "tilt": cfg.solar_tilt,
+            "azimuth": cfg.solar_azimuth,
+            "performance_ratio": cfg.solar_performance_ratio,
+        },
+    }
+
+
+def open_meteo_url(cfg: WeatherGuardConfig) -> str:
+    """One call for both storm mode and the solar forecast (3 days, local days)."""
     return (
-        f"{OPEN_METEO_URL}?latitude={lat:.3f}&longitude={lon:.3f}"
-        "&hourly=weather_code,wind_gusts_10m&wind_speed_unit=kmh"
-        f"&timezone=UTC&forecast_hours={int(hours)}"
+        f"{OPEN_METEO_URL}?latitude={cfg.latitude:.3f}&longitude={cfg.longitude:.3f}"
+        "&hourly=weather_code,wind_gusts_10m,global_tilted_irradiance"
+        "&daily=sunshine_duration&wind_speed_unit=kmh"
+        f"&tilt={cfg.solar_tilt:g}&azimuth={cfg.solar_azimuth:g}"
+        "&timezone=auto&timeformat=unixtime&forecast_days=3"
     )
 
 
@@ -166,30 +253,47 @@ def _fetch_json(url: str) -> Any:
         return json.loads(resp.read(512 * 1024))
 
 
-def check_sources(cfg: WeatherGuardConfig, fetch=_fetch_json) -> list[SourceResult]:
+@dataclass(slots=True)
+class Check:
+    """One poll: what each source said, and the solar forecast if it came."""
+
+    results: list[SourceResult]
+    solar: dict[str, Any] | None = None
+
+
+def check_sources(
+    cfg: WeatherGuardConfig, fetch=_fetch_json, now: float | None = None
+) -> Check:
     """Poll every enabled source once. Blocking: run it in a thread."""
-    results: list[SourceResult] = []
+    now = time.time() if now is None else now
+    check = Check([])
     lat, lon = cfg.latitude, cfg.longitude
     if lat is None or lon is None:
-        return results
+        return check
     if cfg.nhc_enabled:
         try:
             reasons = parse_nhc(fetch(NHC_URL), lat, lon, cfg.nhc_radius_km)
-            results.append(SourceResult("nhc", True, reasons))
+            check.results.append(SourceResult("nhc", True, reasons))
         except Exception as exc:  # noqa: BLE001 - a source failing is not fatal
-            results.append(SourceResult("nhc", False, error=str(exc)))
+            check.results.append(SourceResult("nhc", False, error=str(exc)))
     if cfg.open_meteo_enabled:
         try:
-            data = fetch(open_meteo_url(lat, lon, cfg.forecast_hours))
+            data = fetch(open_meteo_url(cfg))
             reasons = parse_open_meteo(
                 data,
+                now=now,
+                forecast_hours=cfg.forecast_hours,
                 gust_threshold_kmh=cfg.gust_threshold_kmh,
                 thunderstorms=cfg.thunderstorm_alert,
             )
-            results.append(SourceResult("open_meteo", True, reasons))
+            check.results.append(SourceResult("open_meteo", True, reasons))
+            try:
+                check.solar = parse_solar(data, cfg, now)
+            except Exception as exc:  # noqa: BLE001 - storm mode must not care
+                log.warning("weather.solar_parse_failed", error=str(exc))
         except Exception as exc:  # noqa: BLE001
-            results.append(SourceResult("open_meteo", False, error=str(exc)))
-    return results
+            check.results.append(SourceResult("open_meteo", False, error=str(exc)))
+    return check
 
 
 # --------------------------------------------------------------------------- #

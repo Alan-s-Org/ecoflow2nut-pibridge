@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from pathlib import Path
 
 import pytest
@@ -205,6 +206,119 @@ async def test_manual_override_cancels_the_wait(tmp_path: Path) -> None:
     assert daemon._eve_state is False
 
 
+def _watchdog_daemon(tmp_path: Path) -> Daemon:
+    config = Config(
+        ecoflow=EcoflowConfig(
+            mac="DC:06:75:A8:3E:29", serial="E201ZE1APH560861", model="e2000"
+        )
+    )
+    config.nut.dev_file_path = str(tmp_path / "ecoflow.dev")
+    config.settings_file = str(tmp_path / "settings.json")
+    return Daemon(config)
+
+
+def _hurry_the_watchdog(monkeypatch):
+    """Collapse the watchdog's tick, without starving the event loop.
+
+    Bind the real sleep first: the patch target is the shared ``asyncio``
+    module, so a replacement that called ``asyncio.sleep`` would recurse -- and
+    so a test that wants to wait for real needs the returned original, not the
+    patched name.
+    """
+    real_sleep = asyncio.sleep
+
+    async def _tick(_seconds: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr("ecoflow_nut.main.asyncio.sleep", _tick)
+    return real_sleep
+
+
+async def test_watchdog_reconnects_before_it_restarts_the_process(tmp_path, monkeypatch):
+    """A quiet link is worth a reconnect before it is worth a restart.
+
+    Exiting costs the supervisor's backoff, a cold scan and a fresh handshake,
+    and races the device: a station that has just lost its only client needs a
+    moment before it advertises again. Reconnecting in-process is both cheaper
+    and likelier to work, so it has to be tried first.
+    """
+    from ecoflow_nut import main as main_mod
+
+    daemon = _watchdog_daemon(tmp_path)
+    disconnects: list[bool] = []
+
+    class _Client:
+        async def disconnect(self) -> None:
+            disconnects.append(True)
+
+    daemon._active_client = _Client()  # type: ignore[assignment]
+    # Make the link look stale enough to trip the watchdog immediately, and
+    # keep it stale: nothing here ever brings the telemetry back.
+    daemon._last_write_monotonic = time.monotonic() - 10_000
+    _hurry_the_watchdog(monkeypatch)
+
+    with pytest.raises(SystemExit) as exc:
+        await daemon._watchdog()
+
+    assert exc.value.code == 70, "gives up eventually so the supervisor restarts us"
+    assert (
+        len(disconnects) == main_mod.WATCHDOG_MAX_RECOVERIES + 1
+    ), "one release per reconnect attempt, plus one before exiting"
+
+
+async def test_watchdog_stands_down_once_the_link_recovers(tmp_path, monkeypatch):
+    """A reconnect that works must not still cost a restart."""
+    daemon = _watchdog_daemon(tmp_path)
+    disconnects: list[bool] = []
+
+    class _Client:
+        async def disconnect(self) -> None:
+            disconnects.append(True)
+            # Stand in for the run loop reconnecting and telemetry resuming.
+            daemon._last_write_monotonic = time.monotonic()
+
+    daemon._active_client = _Client()  # type: ignore[assignment]
+    daemon._last_write_monotonic = time.monotonic() - 10_000
+    real_sleep = _hurry_the_watchdog(monkeypatch)
+
+    task = asyncio.create_task(daemon._watchdog())
+    await real_sleep(0.2)  # thousands of ticks at the patched rate
+    assert not task.done(), "a recovered link must not be escalated to a restart"
+    assert disconnects == [True], "and must not be dropped again"
+    daemon._stop.set()
+    await asyncio.wait_for(task, timeout=5)
+
+
+async def test_watchdog_still_exits_if_the_disconnect_fails(tmp_path, monkeypatch):
+    """A wedged link must not stop the restart -- exiting is the recovery."""
+    daemon = _watchdog_daemon(tmp_path)
+
+    class _StuckClient:
+        async def disconnect(self) -> None:
+            raise OSError("transport already gone")
+
+    daemon._active_client = _StuckClient()  # type: ignore[assignment]
+    daemon._last_write_monotonic = time.monotonic() - 10_000
+    _hurry_the_watchdog(monkeypatch)
+
+    with pytest.raises(SystemExit) as exc:
+        await daemon._watchdog()
+    assert exc.value.code == 70
+
+
+async def test_watchdog_escalates_when_there_is_nothing_to_disconnect(
+    tmp_path, monkeypatch
+):
+    """Stuck mid-reconnect with no client is exactly when the restart is due."""
+    daemon = _watchdog_daemon(tmp_path)
+    daemon._last_write_monotonic = time.monotonic() - 10_000
+    _hurry_the_watchdog(monkeypatch)
+
+    with pytest.raises(SystemExit) as exc:
+        await daemon._watchdog()
+    assert exc.value.code == 70
+
+
 # --- device settings + storm mode ------------------------------------------ #
 class _FakeClient:
     is_connected = True
@@ -216,69 +330,97 @@ class _FakeClient:
         self.sent.append(packet)
 
 
-def _sent_fields(client: _FakeClient) -> list[dict]:
-    from ecoflow_nut.protocol import decode_message
+def _e2000(tmp_path: Path) -> Daemon:
+    return Daemon(
+        Config(
+            ecoflow=EcoflowConfig(mac="AA:BB:CC:DD:EE:FF", serial="E201", model="e2000"),
+            nut=NutConfig(dev_file_path=str(tmp_path / "ecoflow.dev")),
+            settings_file=str(tmp_path / "settings.json"),
+        )
+    )
 
-    return [decode_message(p.payload) for p in client.sent]
+
+def _sent(client: _FakeClient) -> list[tuple[int, bytes]]:
+    return [(p.cmd_id, p.payload) for p in client.sent]
 
 
 async def test_device_settings_go_to_the_unit_not_the_settings_file(
     tmp_path: Path,
 ) -> None:
-    daemon = _daemon(tmp_path)
+    daemon = _e2000(tmp_path)
     client = _FakeClient()
     daemon._active_client = client
     result = await daemon._update_settings({"device.max_charge_percent": 95})
-    assert _sent_fields(client) == [{33: 95}]
+    assert _sent(client) == [(0x31, bytes([95]))]
     assert result["values"]["device.max_charge_percent"] == 95
     assert "device.max_charge_percent" in result["changed"]
     assert not (tmp_path / "settings.json").exists()
 
 
+async def test_settings_form_lists_the_connected_models_settings(
+    tmp_path: Path,
+) -> None:
+    keys = {f["key"] for f in _e2000(tmp_path)._get_settings()["fields"]}
+    assert "device.ac_charging" in keys  # DELTA 2 generation only
+    assert "device.beep" not in keys  # DELTA 3 only
+    keys = {f["key"] for f in _daemon(tmp_path)._get_settings()["fields"]}
+    assert "device.beep" in keys
+
+
 async def test_bad_device_setting_sends_nothing(tmp_path: Path) -> None:
-    daemon = _daemon(tmp_path)
+    daemon = _e2000(tmp_path)
     client = _FakeClient()
     daemon._active_client = client
     with pytest.raises(ValueError, match="device.max_charge_percent"):
         await daemon._update_settings(
-            {"device.beep": True, "device.max_charge_percent": 10}
+            {"device.ac_charging": True, "device.max_charge_percent": 10}
         )
     assert client.sent == []
 
 
 async def test_device_setting_while_offline_raises(tmp_path: Path) -> None:
-    daemon = _daemon(tmp_path)
+    daemon = _e2000(tmp_path)
     with pytest.raises(RuntimeError):
-        await daemon._update_settings({"device.beep": False})
+        await daemon._update_settings({"device.ac_charging": False})
+
+
+async def test_set_over_the_control_socket(tmp_path: Path) -> None:
+    daemon = _e2000(tmp_path)
+    client = _FakeClient()
+    daemon._active_client = client
+    assert await daemon._exec_control("set ac_charge_watts 1500") == (
+        "ok: ac_charge_watts = 1500"
+    )
+    assert _sent(client) == [(0x45, b"\xff\xff\xdc\x05\xff")]
 
 
 async def test_storm_profile_is_sent_once_then_back_to_normal(tmp_path: Path) -> None:
     from ecoflow_nut.weather import SourceResult
 
-    daemon = _daemon(tmp_path)
+    daemon = _e2000(tmp_path)
     cfg = daemon._config.weather
     cfg.enabled = True
-    cfg.storm_ac_charge_watts = 1500
+    cfg.storm_ac_charge_watts = 1800
     client = _FakeClient()
     daemon._active_client = client
 
     await daemon._apply_weather_profile()  # normal profile: 80 %
-    assert _sent_fields(client) == [{33: 80}]
+    assert _sent(client) == [(0x31, bytes([80]))]
     await daemon._apply_weather_profile()  # unchanged: nothing resent
     assert len(client.sent) == 1
 
     daemon._weather.observe([SourceResult("nhc", True, ["cyclone"])], now=0)
     await daemon._apply_weather_profile()
-    assert _sent_fields(client)[1:] == [{33: 100}, {54: 1500, 125: 0}]
+    assert _sent(client)[1:] == [(0x31, bytes([100])), (0x45, b"\xff\xff\x08\x07\xff")]
 
     cfg.mode = "normal"
     await daemon._apply_weather_profile()
-    assert _sent_fields(client)[-1] == {33: 80}
+    assert _sent(client)[-1] == (0x31, bytes([80]))
     assert daemon._weather_status()["applied"] is True
 
 
 async def test_storm_profile_waits_for_a_connection(tmp_path: Path) -> None:
-    daemon = _daemon(tmp_path)
+    daemon = _e2000(tmp_path)
     daemon._config.weather.enabled = True
     await daemon._apply_weather_profile()
     assert daemon._weather_status()["applied"] is False

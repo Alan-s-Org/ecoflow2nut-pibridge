@@ -26,6 +26,7 @@ import structlog
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .config import Config
+    from .device_settings import DeviceSetting
 
 log = structlog.get_logger(__name__)
 
@@ -203,7 +204,19 @@ FIELDS: tuple[Field, ...] = (
         "NUT thresholds",
         0,
         5000,
+        "Fallback only, for models that do not measure input voltage: "
         "AC input above this counts as 'on line' (OL).",
+    ),
+    Field(
+        "nut.ac_input_present_min_volts",
+        ("nut", "ac_input_present_min_volts"),
+        "int",
+        "AC-present min (V)",
+        "NUT thresholds",
+        0,
+        500,
+        "Preferred where the device measures it (DELTA 2 generation): mains "
+        "above this many volts count as 'on line' (OL), whatever the wattage.",
     ),
     Field(
         "nut.input_transfer_low",
@@ -450,8 +463,11 @@ DEVICE_GROUP = "Réglages EcoFlow"
 WEATHER_MODES = ("auto", "storm", "normal")
 
 
-def schema() -> list[dict[str, Any]]:
-    """The field schema sent to the browser to render the settings form."""
+def schema(device: tuple[DeviceSetting, ...] = ()) -> list[dict[str, Any]]:
+    """The field schema sent to the browser to render the settings form.
+
+    ``device`` is the connected model's own settings (``driver.settings``).
+    """
     return [
         {
             "key": f.key,
@@ -464,12 +480,10 @@ def schema() -> list[dict[str, Any]]:
             "help": f.help,
         }
         for f in FIELDS
-    ] + _device_schema()
+    ] + _device_schema(device)
 
 
-def _device_schema() -> list[dict[str, Any]]:
-    from .delta3 import DEVICE_SETTINGS
-
+def _device_schema(device: tuple[DeviceSetting, ...]) -> list[dict[str, Any]]:
     return [
         {
             "key": DEVICE_PREFIX + s.key,
@@ -481,7 +495,7 @@ def _device_schema() -> list[dict[str, Any]]:
             "step": 1 if s.kind == "int" else None,
             "help": s.help,
         }
-        for s in DEVICE_SETTINGS
+        for s in device
     ]
 
 
@@ -596,13 +610,26 @@ class SettingsStore:
             return
         if not isinstance(data, dict):
             return
+        before = current_values(config)
         # Apply per-key so one bad/stale key can't drop the whole file.
         for key, value in data.items():
             try:
                 apply_updates(config, {key: value})
             except ValueError as exc:
                 log.warning("settings.skip_key", key=key, error=str(exc))
+        # Name the keys that actually changed, not just how many were read.
+        # This file outlives the config it was saved from -- swap the device and
+        # its nameplate (capacity, nominal power) and auto-shutdown policy keep
+        # silently winning over the new YAML, which is invisible otherwise.
+        after = current_values(config)
+        overridden = sorted(k for k, v in after.items() if before.get(k) != v)
         log.info("settings.loaded", path=str(self._path), count=len(data))
+        if overridden:
+            log.warning(
+                "settings.overriding_config",
+                keys=overridden,
+                note="these come from the saved settings file, not config.yaml",
+            )
 
     def save(self, config: Config) -> None:
         """Atomically persist the full current editable state to JSON."""

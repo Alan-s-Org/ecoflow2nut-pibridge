@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ecoflow-nut-bridge"
-version = "0.1.8"
-description = "Expose an EcoFlow DELTA 3 portable power station as a standard NUT UPS over BLE."
+version = "0.2.0"
+description = "Expose an EcoFlow portable power station as a standard NUT UPS over BLE."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 authors = [{ name = "ecoflow-nut-bridge contributors" }]
-keywords = ["ecoflow", "nut", "ups", "ble", "delta3"]
+keywords = ["ecoflow", "nut", "ups", "ble", "delta2", "delta3"]
 dependencies = [
     "bleak>=0.22",
     "bleak-retry-connector>=3.5",
@@ -28,6 +28,8 @@ web = ["aiohttp>=3.9"]
 postgres = ["asyncpg>=0.29"]
 # Drive a downstream HomeKit-over-BLE outlet (e.g. Eve Energy) as a cut target.
 eve = ["aiohomekit>=3.1"]
+# Publish to MQTT with Home Assistant discovery.
+mqtt = ["aiomqtt>=2.0"]
 # Convenience: both optional server features.
 server = ["aiohttp>=3.9", "asyncpg>=0.29"]
 dev = [

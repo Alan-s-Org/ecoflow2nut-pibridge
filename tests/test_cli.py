@@ -4,7 +4,8 @@ import pytest
 from click.testing import CliRunner
 
 from ecoflow_nut.cli import cli
-from ecoflow_nut.main import OUTPUT_BUILDERS, parse_control_command
+from ecoflow_nut.devices import DRIVERS, OUTPUT_KINDS
+from ecoflow_nut.main import parse_control_command
 
 
 def _write_config(tmp_path) -> str:
@@ -12,8 +13,8 @@ def _write_config(tmp_path) -> str:
     cfg = tmp_path / "config.yaml"
     cfg.write_text(
         "ecoflow:\n"
-        '  mac: "AA:BB:CC:DD:EE:FF"\n'
-        '  serial: "P231XXXXXXXXXXXX"\n'
+        '  mac: "DE:AD:BE:EF:00:01"\n'
+        '  serial: "P231ZE1APH560861"\n'
         "nut:\n"
         f'  dev_file_path: "{dev}"\n'
         "logging:\n"
@@ -58,8 +59,20 @@ def test_parse_control_command_rejects(line):
         parse_control_command(line)
 
 
-def test_output_builders_cover_all_kinds():
-    assert set(OUTPUT_BUILDERS) == {"ac", "usb", "dc"}
+def test_every_protocol_driver_builds_every_output_kind():
+    """Every driver that claims to know a protocol must support all outputs.
+
+    ``raw`` is excluded deliberately: it exists for devices whose protocol is
+    unknown, so it refuses control rather than send a guessed opcode.
+    """
+    assert set(OUTPUT_KINDS) == {"ac", "usb", "dc"}
+    protocol_drivers = {n: d for n, d in DRIVERS.items() if n != "raw"}
+    assert protocol_drivers, "expected at least one real protocol driver"
+    for name, driver in protocol_drivers.items():
+        for kind in OUTPUT_KINDS:
+            for enabled in (True, False):
+                packet = driver.output_packet(kind, enabled)
+                assert packet.payload, f"{name}/{kind} produced an empty payload"
 
 
 def test_parse_set_command() -> None:

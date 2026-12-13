@@ -11,13 +11,13 @@ from typing import Any
 import click
 import structlog
 
-from . import delta3, eve_outlet, protocol
+from . import delta3, devices, eve_outlet, protocol, sniffer
 from . import switchbot as switchbot_mod
 from .ble_client import EcoFlowBLE
 from .config import Config, load_config
-from .delta3 import DeviceState
-from .main import OUTPUT_BUILDERS, configure_logging, run_daemon, seed_state
+from .main import configure_logging, run_daemon, seed_state
 from .nut_writer import NutWriter, build_variables
+from .state import DeviceState
 
 log = structlog.get_logger(__name__)
 
@@ -162,7 +162,8 @@ def _toggle(config: Config, kind: str, state: str) -> None:
         return
     # No daemon listening: connect directly (only works if nothing else holds BLE).
     click.echo("no running daemon; connecting directly...")
-    asyncio.run(_send(config, OUTPUT_BUILDERS[kind](on)))
+    driver = devices.get_driver(config.ecoflow.model)
+    asyncio.run(_send(config, driver.output_packet(kind, on)))
     click.echo(f"sent (direct): {command}")
 
 
@@ -176,7 +177,7 @@ def _toggle(config: Config, kind: str, state: str) -> None:
 )
 @click.pass_context
 def cli(ctx: click.Context, config_path: str) -> None:
-    """EcoFlow DELTA 3 NUT bridge."""
+    """EcoFlow-to-NUT bridge."""
     ctx.ensure_object(dict)
     ctx.obj["config_path"] = config_path
 
@@ -224,6 +225,8 @@ def read(ctx: click.Context, show_raw: bool, watch: bool) -> None:
                 "soc_percent": state.soc_percent,
                 "ac_input_watts": state.ac_input_watts,
                 "ac_output_watts": state.ac_output_watts,
+                "solar_input_watts": state.solar_input_watts,
+                "ac_input_voltage": state.ac_input_voltage,
                 "usb_output_watts": state.usb_output_watts,
                 "usbc_output_watts": state.usbc_output_watts,
                 "input_watts": state.input_watts,
@@ -237,6 +240,212 @@ def read(ctx: click.Context, show_raw: bool, watch: bool) -> None:
             indent=2,
         )
     )
+
+
+@cli.command()
+@click.option("--timeout", default=10, show_default=True, help="Scan seconds.")
+@click.option("--all", "show_all", is_flag=True, help="Include non-EcoFlow devices.")
+@click.pass_context
+def scan(ctx: click.Context, timeout: int, show_all: bool) -> None:
+    """Scan for EcoFlow power stations and show how to configure them.
+
+    Use this to find a device's MAC, its advertised name (which encodes the
+    model -- ``EF-D3…`` is a DELTA 3, ``EF-R35…`` a DELTA 2 Max) and the
+    encrypt_type its handshake needs.
+    """
+    config = load_config(ctx.obj["config_path"])
+    configure_logging(config.logging.level, config.logging.format)
+    from .ble_client import scan_devices
+
+    found = asyncio.run(scan_devices(config.ble.adapter, timeout))
+    if not show_all:
+        found = [d for d in found if d["looks_like_ecoflow"]]
+        if not found:
+            click.echo(
+                "no EcoFlow devices seen. The unit advertises only while awake and "
+                "not already connected -- close the EcoFlow app first, then retry "
+                "with --all to list every BLE device in range."
+            )
+            return
+    click.echo(json.dumps(found, indent=2))
+
+
+@cli.command()
+@click.option("--seconds", default=20, show_default=True, help="Listen time per attempt.")
+@click.pass_context
+def probe(ctx: click.Context, seconds: int) -> None:
+    """Find which frame version a device authenticates with.
+
+    Sending the wrong version makes a device **drop the connection** during
+    authentication rather than answer, so "connected, then disconnected" is the
+    signature of a wrong guess -- not something a longer timeout can fix.
+
+    This connects once per candidate version and reports which one keeps the
+    link up and produces telemetry. Put the winner in ``ecoflow.packet_version``.
+    """
+    config = load_config(ctx.obj["config_path"])
+    configure_logging(config.logging.level, config.logging.format)
+    asyncio.run(_probe(config, seconds))
+
+
+# Candidate frame versions, most likely first: every modern EcoFlow device uses
+# V3; only the DELTA 2 generation, River 2 and Wave 2 still speak V2.
+PROBE_VERSIONS = (3, 2, 4)
+
+
+async def _probe(config: Config, seconds: int) -> None:
+    results: list[tuple[int, str, int]] = []
+    for version in PROBE_VERSIONS:
+        config.ecoflow.packet_version = version
+        click.echo(f"\n=== trying packet_version {version} ===")
+        frames: list[object] = []
+        client = EcoFlowBLE(config.ecoflow, config.ble, on_packet=frames.append)
+        try:
+            await client.connect()
+        except Exception as exc:  # noqa: BLE001 - report and try the next version
+            click.echo(f"  connect failed: {exc}")
+            results.append((version, f"connect failed: {exc}", 0))
+            continue
+        try:
+            authed = await client.wait_authenticated(timeout=seconds)
+            # Keep listening briefly: a device that accepts the auth starts
+            # streaming telemetry, one that rejects it drops the link instead.
+            await asyncio.sleep(min(seconds, 10))
+            connected = client.is_connected
+            if authed and connected:
+                verdict = "AUTHENTICATED, link stable"
+            elif authed and not connected:
+                verdict = "replied then disconnected (version likely wrong)"
+            elif not connected:
+                verdict = "disconnected by device (version likely wrong)"
+            else:
+                verdict = "connected but silent (check serial / user_id)"
+            click.echo(f"  {verdict} -- {len(frames)} frame(s)")
+            results.append((version, verdict, len(frames)))
+        finally:
+            await client.disconnect()
+
+    click.echo("\n--- summary ---")
+    for version, verdict, count in results:
+        click.echo(f"  packet_version {version}: {verdict} ({count} frames)")
+    winners = [v for v, _, count in results if count > 0]
+    if winners:
+        click.echo(
+            f"\nSet 'ecoflow.packet_version: {winners[0]}' in config.yaml, then run "
+            "'ecoflow-nut sniff' to identify the telemetry layout."
+        )
+    else:
+        click.echo(
+            "\nNo version produced frames. If every attempt was disconnected by the "
+            "device, it may use a frame format this bridge does not implement yet "
+            "(EcoFlow also has a V4 format) -- capture the raw traffic and open an "
+            "issue. If attempts were silent instead, re-check ecoflow.serial and "
+            "ecoflow.user_id: authentication hashes both."
+        )
+
+
+@cli.command()
+@click.option("--seconds", default=60, show_default=True, help="Capture duration.")
+@click.option(
+    "--out",
+    "out_path",
+    type=click.Path(dir_okay=False, writable=True),
+    default=None,
+    help="Write every frame to this file as JSON lines, for offline analysis.",
+)
+@click.option("--verbose", is_flag=True, help="Log every frame, not just new kinds.")
+@click.pass_context
+def sniff(ctx: click.Context, seconds: int, out_path: str | None, verbose: bool) -> None:
+    """Capture and decode raw telemetry frames (a reverse-engineering aid).
+
+    Connects like the daemon does but reports *every* frame the device sends --
+    including ones no driver claims yet -- with a best-effort decode against the
+    configured model's layouts. Use it to confirm a new model really speaks the
+    protocol we assumed, and that the field offsets line up with the values on
+    the unit's own screen.
+    """
+    config = load_config(ctx.obj["config_path"])
+    configure_logging(config.logging.level, config.logging.format)
+    asyncio.run(_sniff(config, seconds, out_path, verbose))
+
+
+async def _sniff(
+    config: Config, seconds: int, out_path: str | None, verbose: bool
+) -> None:
+    driver = devices.get_driver(config.ecoflow.model)
+    counts: dict[sniffer.FrameKey, int] = {}
+    latest: dict[sniffer.FrameKey, dict] = {}
+    warnings: dict[sniffer.FrameKey, str] = {}
+    handle = open(out_path, "w") if out_path else None  # noqa: SIM115
+
+    def _on_packet(packet) -> None:
+        key = sniffer.frame_key(packet)
+        first = key not in counts
+        counts[key] = counts.get(key, 0) + 1
+        info = sniffer.describe_packet(driver, packet)
+        latest[key] = info
+        if (note := sniffer.layout_coverage(driver, packet)) is not None:
+            warnings[key] = note
+        if handle is not None:
+            handle.write(json.dumps(info) + "\n")
+        if first or verbose:
+            label = info.get("message", "unknown")
+            click.echo(f"{sniffer.format_key(key)} len={info['payload_len']:<4} {label}")
+
+    client = EcoFlowBLE(config.ecoflow, config.ble, on_packet=_on_packet)
+    click.echo(f"connecting to {config.ecoflow.mac} as model {driver.name}...")
+    await client.connect()
+    try:
+        if not await client.wait_authenticated(timeout=30):
+            click.echo("warning: no frame arrived within 30s (auth may have failed)")
+        await asyncio.sleep(seconds)
+    finally:
+        await client.disconnect()
+        if handle is not None:
+            handle.close()
+
+    click.echo("")
+    if not counts:
+        raise click.ClickException(
+            "no frames captured. Check ecoflow.serial/user_id and that nothing else "
+            "holds the BLE connection (the device accepts only one client)."
+        )
+    click.echo(f"--- {sum(counts.values())} frames, {len(counts)} distinct kinds ---")
+    for key, count in sorted(counts.items(), key=lambda kv: -kv[1]):
+        info = latest[key]
+        label = info.get("message", "unknown")
+        click.echo(f"\n{sniffer.format_key(key)}  x{count}  {label}")
+        if note := warnings.get(key):
+            click.echo(f"  ! {note}")
+        fields = info.get("fields") or info.get("protobuf")
+        if fields:
+            for name, value in fields.items():
+                click.echo(f"    {name} = {value}")
+        else:
+            click.echo(f"    payload = {info['payload_hex']}")
+
+    click.echo("\n--- merged state ---")
+    click.echo(json.dumps(_state_summary(client.state), indent=2))
+    if out_path:
+        click.echo(f"\nwrote {sum(counts.values())} frames to {out_path}")
+
+
+def _state_summary(state: DeviceState) -> dict[str, object]:
+    return {
+        "soc_percent": state.soc_percent,
+        "soc_source": state.soc_source,
+        "ac_input_watts": state.ac_input_watts,
+        "ac_output_watts": state.ac_output_watts,
+        "ac_input_voltage": state.ac_input_voltage,
+        "solar_input_watts": state.solar_input_watts,
+        "input_watts": state.input_watts,
+        "output_watts": state.output_watts,
+        "ac_input_present": state.ac_input_present,
+        "ac_output_on": state.ac_output_on,
+        "remain_charge_minutes": state.remain_charge_minutes,
+        "remain_discharge_minutes": state.remain_discharge_minutes,
+        "error_code": state.error_code,
+    }
 
 
 @cli.group()
@@ -276,49 +485,6 @@ def _register_toggle(group: click.Group, kind: str) -> None:
 _register_toggle(ac, "ac")
 _register_toggle(usb, "usb")
 _register_toggle(dc, "dc")
-
-
-def _settings_help() -> str:
-    from .delta3 import DEVICE_SETTINGS
-
-    lines = []
-    for s in DEVICE_SETTINGS:
-        span = "on|off" if s.kind == "bool" else f"{s.minimum}-{s.maximum} {s.unit}"
-        lines.append(f"  {s.key:<24} {span.strip()}")
-    return "\n".join(lines)
-
-
-@cli.command(
-    "set",
-    help=f"""Change a DELTA 3 setting, e.g. 'set max_charge_percent 100'.
-
-\b
-Settings:
-{_settings_help()}
-""",
-)
-@click.argument("setting")
-@click.argument("value")
-@click.pass_context
-def set_setting(ctx: click.Context, setting: str, value: str) -> None:
-    from .delta3 import setting_packet
-
-    config = load_config(ctx.obj["config_path"])
-    configure_logging(config.logging.level, config.logging.format)
-    try:
-        packet = setting_packet(setting, value)
-    except ValueError as exc:
-        raise click.BadParameter(str(exc)) from None
-    command = f"set {setting} {value}"
-    resp = _send_via_socket(config.control_socket_path, command)
-    if resp is not None:
-        click.echo(f"daemon: {resp}")
-        if resp.startswith("error"):
-            raise SystemExit(1)
-        return
-    click.echo("no running daemon; connecting directly...")
-    asyncio.run(_send(config, packet))
-    click.echo(f"sent (direct): {command}")
 
 
 @cli.group()
@@ -530,8 +696,45 @@ def main() -> None:
     cli(obj={})
 
 
-if __name__ == "__main__":  # pragma: no cover
-    main()
+@cli.command("set")
+@click.argument("setting", required=False)
+@click.argument("value", required=False)
+@click.pass_context
+def set_setting(ctx: click.Context, setting: str | None, value: str | None) -> None:
+    """Change a power-station setting, e.g. 'set max_charge_percent 100'.
+
+    Run without arguments to list the settings the configured model accepts.
+    """
+    from .devices import get_driver
+    from .state import DeviceState
+
+    config = load_config(ctx.obj["config_path"])
+    driver = get_driver(config.ecoflow.model)
+    if setting is None or value is None:
+        for s in driver.settings:
+            span = "on|off" if s.kind == "bool" else f"{s.minimum}-{s.maximum} {s.unit}"
+            click.echo(f"{s.key:<24} {span.strip():<14} {s.label}")
+        return
+    configure_logging(config.logging.level, config.logging.format)
+    try:
+        # Validated here so a typo fails fast; the daemon builds its own packet
+        # with the live state (some commands carry current values along).
+        packet = driver.setting_packet(setting, value, DeviceState())
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from None
+    command = f"set {setting} {value}"
+    resp = _send_via_socket(config.control_socket_path, command)
+    if resp is not None:
+        click.echo(f"daemon: {resp}")
+        if resp.startswith("error"):
+            raise SystemExit(1)
+        return
+    if setting == "energy_backup":
+        # Its command also carries the backup level, which only the daemon knows.
+        raise click.ClickException("energy_backup needs the daemon running")
+    click.echo("no running daemon; connecting directly...")
+    asyncio.run(_send(config, packet))
+    click.echo(f"sent (direct): {command}")
 
 
 @cli.command("weather")
@@ -547,7 +750,8 @@ def weather_check(ctx: click.Context) -> None:
     cfg = config.weather
     if cfg.latitude is None or cfg.longitude is None:
         raise click.ClickException("set weather.latitude and weather.longitude first")
-    results = weather.check_sources(cfg)
+    check = weather.check_sources(cfg)
+    results = check.results
     for r in results:
         if not r.ok:
             click.echo(f"{r.name}: ERREUR {r.error}")
@@ -558,3 +762,11 @@ def weather_check(ctx: click.Context) -> None:
             click.echo(f"{r.name}: rien à signaler")
     alert = any(r.ok and r.reasons for r in results)
     click.echo(f"=> {'ALERTE' if alert else 'calme'}")
+    if check.solar is not None:
+        for day in check.solar["days"]:
+            pv = "?" if day["pv_kwh"] is None else f"{day['pv_kwh']} kWh"
+            click.echo(f"soleil {day['date']} : {day['sun_hours']} h, production ~{pv}")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

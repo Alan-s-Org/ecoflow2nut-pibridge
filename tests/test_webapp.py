@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -115,7 +117,10 @@ async def test_index_served(secured: TestClient) -> None:
     resp = await secured.get("/")
     assert resp.status == 200
     body = await resp.text()
-    assert "EcoFlow DELTA 3" in body
+    # The shell ships a model-agnostic heading; the configured model name is
+    # filled in from /api/state, since the bridge drives several models.
+    assert 'id="deviceModel"' in body
+    assert "EcoFlow" in body
     # Visual port + auto-shutdown status indicators are present.
     for marker in ('id="stAc"', 'id="stUsb"', 'id="stDc"', 'id="asLed"'):
         assert marker in body
@@ -433,5 +438,232 @@ async def test_require_auth_for_read_blocks_unauthenticated(harness: _Harness) -
         assert (await client.get("/api/state")).status == 401
         ok = await client.get("/api/state", headers={"X-Auth-Token": "s3cret"})
         assert ok.status == 200
+    finally:
+        await client.close()
+
+
+def test_state_reports_how_often_it_publishes(tmp_path):
+    """The UI paces itself off this, so it has to be the telemetry cadence.
+
+    poll_interval_seconds is the BLE *link watchdog* tick and says nothing about
+    how often a reading appears. Pacing the dashboard off it showed 2-second-old
+    data on a 5-second refresh -- and anyone who set the watchdog to the
+    minute-scale value its name invites would have had a dashboard that looked
+    dead while the bridge was publishing 30 times a minute.
+    """
+    from ecoflow_nut.config import Config, EcoflowConfig
+    from ecoflow_nut.main import Daemon
+
+    config = Config(
+        ecoflow=EcoflowConfig(
+            mac="DC:06:75:A8:3E:29", serial="E201ZE1APH560861", model="e2000"
+        )
+    )
+    config.nut.dev_file_path = str(tmp_path / "ecoflow.dev")
+    config.settings_file = str(tmp_path / "settings.json")
+    config.ecoflow.poll_interval_seconds = 60  # a watchdog tick, not a data rate
+    config.nut.min_write_interval_seconds = 2.0
+
+    payload = Daemon(config)._web_state()
+    assert payload["publish_interval_seconds"] == 2.0
+    assert payload["poll_interval_seconds"] == 60, "still reported, just not paced on"
+
+
+async def _events_server(
+    harness: _Harness, config: WebConfig | None = None
+) -> tuple[TestClient, WebServer]:
+    server = WebServer(
+        config or WebConfig(auth_token="s3cret"),
+        state_provider=harness.state,
+        control=harness.control,
+        history=harness.history,
+        autoshutdown_status=harness.autoshutdown_status,
+        get_settings=harness.get_settings,
+        update_settings=harness.update_settings,
+        energy=harness.energy,
+        history_enabled=True,
+    )
+    client = TestClient(TestServer(server.build_app()))
+    await client.start_server()
+    return client, server
+
+
+async def _next_event(resp, timeout: float = 5.0) -> dict:
+    """Read one SSE ``data:`` frame, skipping keepalive comments."""
+    while True:
+        line = await asyncio.wait_for(resp.content.readline(), timeout=timeout)
+        if not line:
+            raise AssertionError("stream closed")
+        if line.startswith(b"data: "):
+            return json.loads(line[len(b"data: ") :])
+
+
+async def test_events_stream_opens_with_the_current_state(harness: _Harness) -> None:
+    """A fresh page must paint at once, not wait for the next frame to arrive."""
+    client, _server = await _events_server(harness)
+    try:
+        resp = await client.get("/api/events")
+        assert resp.status == 200
+        assert resp.headers["Content-Type"].startswith("text/event-stream")
+        first = await _next_event(resp)
+        assert first["soc_percent"] == 55
+        assert first["control_enabled"] is True
+        resp.close()
+    finally:
+        await client.close()
+
+
+async def test_publish_pushes_to_an_open_stream(harness: _Harness) -> None:
+    """The point of the whole exercise: telemetry arrives without being asked for."""
+    client, server = await _events_server(harness)
+    try:
+        resp = await client.get("/api/events")
+        await _next_event(resp)  # the opening snapshot
+        server.publish({"soc_percent": 42, "status": "OB"})
+        pushed = await _next_event(resp)
+        assert pushed["soc_percent"] == 42
+        assert pushed["status"] == "OB"
+        resp.close()
+    finally:
+        await client.close()
+
+
+async def test_publish_without_listeners_is_a_no_op(harness: _Harness) -> None:
+    """It runs on the decode path, so it must be free when nobody is watching."""
+    _client, server = await _events_server(harness)
+    try:
+        server.publish({"soc_percent": 1})  # must not raise
+    finally:
+        await _client.close()
+
+
+def test_a_slow_client_loses_frames_rather_than_stalling_the_bridge() -> None:
+    """Back-pressure must never reach the BLE decode path.
+
+    Telemetry is a snapshot, not a log: when a browser cannot keep up the right
+    thing to lose is the stalest reading, not the newest -- and never the
+    caller's time.
+    """
+    server = WebServer(
+        WebConfig(),
+        state_provider=dict,
+        control=None,  # type: ignore[arg-type]
+        history=None,  # type: ignore[arg-type]
+        autoshutdown_status=dict,
+        get_settings=dict,
+        update_settings=None,  # type: ignore[arg-type]
+        energy=None,  # type: ignore[arg-type]
+    )
+    queue: asyncio.Queue = asyncio.Queue(maxsize=2)
+    server._subscribers.add(queue)
+
+    for soc in range(6):
+        server.publish({"soc_percent": soc})
+
+    assert queue.qsize() == 2, "bounded, so a dead client cannot grow without limit"
+    kept = [queue.get_nowait()["soc_percent"], queue.get_nowait()["soc_percent"]]
+    assert kept == [4, 5], "the newest readings survive, not the oldest"
+
+
+async def test_events_stream_honours_read_auth(harness: _Harness) -> None:
+    """require_auth_for_read must gate the push stream like every other read."""
+    config = WebConfig(auth_token="s3cret", require_auth_for_read=True)
+    client, _server = await _events_server(harness, config)
+    try:
+        assert (await client.get("/api/events")).status == 401
+        # EventSource cannot set headers, so the token rides on the query string.
+        ok = await client.get("/api/events?token=s3cret")
+        assert ok.status == 200
+        ok.close()
+    finally:
+        await client.close()
+
+
+def test_state_says_what_the_link_is_doing(tmp_path):
+    """ "awaiting device" alone cannot distinguish a reconnect from a dead device.
+
+    A four-second reconnect and a station that is genuinely gone rendered
+    identically, which is precisely what makes a healthy link look flaky.
+    """
+    from ecoflow_nut.config import Config, EcoflowConfig
+    from ecoflow_nut.main import Daemon
+
+    config = Config(
+        ecoflow=EcoflowConfig(
+            mac="DC:06:75:A8:3E:29", serial="E201ZE1APH560861", model="e2000"
+        )
+    )
+    config.nut.dev_file_path = str(tmp_path / "ecoflow.dev")
+    config.settings_file = str(tmp_path / "settings.json")
+    daemon = Daemon(config)
+
+    assert daemon._web_state()["link_state"] == "starting"
+
+    daemon._link_state = "error"
+    daemon._link_error = "device DC:06:75:A8:3E:29 not found during scan"
+    payload = daemon._web_state()
+    assert payload["link_state"] == "error"
+    assert (
+        "not found during scan" in payload["link_error"]
+    ), "the reason has to reach the dashboard, not just the journal"
+
+
+def test_every_link_state_the_daemon_sets_has_a_label():
+    """A state with no label falls back to "starting up", which would lie."""
+    import re
+    from pathlib import Path
+
+    static = Path("src/ecoflow_nut/static/app.js").read_text()
+    labelled = set(re.findall(r"^  (\w+): \[", static, re.M))
+
+    daemon_src = Path("src/ecoflow_nut/main.py").read_text()
+    assigned = set(re.findall(r'_link_state = "(\w+)"', daemon_src))
+
+    assert assigned <= labelled, f"unlabelled link states: {sorted(assigned - labelled)}"
+
+
+async def _solar_client(forecast_fn) -> TestClient:
+    from aiohttp.test_utils import TestServer
+
+    server = WebServer(
+        WebConfig(),
+        state_provider=dict,
+        control=None,  # type: ignore[arg-type]
+        history=None,  # type: ignore[arg-type]
+        autoshutdown_status=dict,
+        get_settings=dict,
+        update_settings=None,  # type: ignore[arg-type]
+        energy=None,  # type: ignore[arg-type]
+        solar_forecast=forecast_fn,
+    )
+    client = TestClient(TestServer(server.build_app()))
+    await client.start_server()
+    return client
+
+
+async def test_solar_forecast_is_served_from_the_cache() -> None:
+    forecast = {"updated": 1, "source": "open-meteo", "hours": [], "days": []}
+    client = await _solar_client(lambda: forecast)
+    try:
+        resp = await client.get("/api/solar_forecast")
+        assert resp.status == 200
+        assert await resp.json() == forecast
+    finally:
+        await client.close()
+
+
+async def test_solar_forecast_before_the_first_poll() -> None:
+    client = await _solar_client(lambda: None)
+    try:
+        body = await (await client.get("/api/solar_forecast")).json()
+        assert body["updated"] is None and body["hours"] == []
+    finally:
+        await client.close()
+
+
+async def test_solar_forecast_404_when_weather_is_off() -> None:
+    client = await _solar_client(None)
+    try:
+        assert (await client.get("/api/solar_forecast")).status == 404
     finally:
         await client.close()

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from ecoflow_nut.config import PricingConfig
 from ecoflow_nut.pricing import compute_energy, is_off_peak
 
@@ -77,3 +79,164 @@ def test_projection_scales_to_day_and_month() -> None:
     assert abs(out["total_cost"] - 0.04) < 1e-6
     # per-day ~= hourly cost * 24
     assert abs(out["cost_per_day"] - 0.04 * 24) < 1e-3
+
+
+def test_both_backends_meter_cost_on_ac_input_only() -> None:
+    """Solar must not reach the bill on either store.
+
+    The SQLite path is exercised for real in test_db_sqlite; Postgres has no
+    server here, so its query is pinned by text instead of going unchecked.
+    ``input_watts`` is the device's total intake -- mains plus PV plus the car
+    port -- and metering against it would charge for every free watt harvested.
+    """
+    import inspect
+
+    from ecoflow_nut import db, db_sqlite
+
+    sources = {
+        "postgres": inspect.getsource(db.TelemetryStore.energy_series),
+        "sqlite": inspect.getsource(db_sqlite.SqliteTelemetryStore._energy_series_sync),
+    }
+    for backend, source in sources.items():
+        assert "avg(ac_input_watts)" in source, f"{backend} does not meter on AC input"
+        assert (
+            "avg(input_watts)" not in source
+        ), f"{backend} meters on total input, which bills solar as grid energy"
+
+
+def _hourly(hours: int, **watts: float) -> list[dict[str, float | str]]:
+    """One bucket per hour at noon-ish, so every bucket lands in the HP window."""
+    return [{"ts": f"2026-06-0{d + 1}T12:00:00+00:00", **watts} for d in range(hours)]
+
+
+def test_a_solar_run_costs_nothing_and_shows_what_it_saved() -> None:
+    """The question behind the feature: what did the servers cost, and what did
+    the sun cover?"""
+    pricing = PricingConfig(enabled=True, price_hp=0.20, price_hc=0.10)
+    # Two hours: 500 W of load, entirely covered by 500 W of PV, nothing bought.
+    series = _hourly(2, in_w=0.0, out_w=500.0, solar_w=500.0)
+
+    money = compute_energy(series, 3600, pricing)
+
+    assert money["grid_kwh"] == 0.0, "nothing came off the wall"
+    assert money["total_cost"] == 0.0, "so there is no bill"
+    assert money["load_kwh"] == pytest.approx(1.0), "the kit still used 1 kWh"
+    assert money["load_cost"] == pytest.approx(0.20), "which would have cost 20c"
+    assert money["solar_kwh"] == pytest.approx(1.0)
+    assert money["solar_savings"] == pytest.approx(0.20)
+    assert money["net_saving"] == pytest.approx(0.20), "the whole load cost was avoided"
+
+
+def test_running_purely_on_the_grid_saves_nothing() -> None:
+    """The control case: no solar, no battery movement, so cost == load cost."""
+    pricing = PricingConfig(enabled=True, price_hp=0.20, price_hc=0.10)
+    series = _hourly(2, in_w=500.0, out_w=500.0, solar_w=0.0)
+
+    money = compute_energy(series, 3600, pricing)
+
+    assert money["total_cost"] == pytest.approx(0.20)
+    assert money["load_cost"] == pytest.approx(0.20)
+    assert money["net_saving"] == pytest.approx(0.0)
+    assert money["solar_savings"] == 0.0
+
+
+def test_charging_the_battery_from_the_grid_shows_a_negative_saving() -> None:
+    """Buying more than you delivered is a real state, not a number to clamp.
+
+    Over a window shorter than a charge cycle this is what stashing cheap
+    off-peak energy looks like, and hiding it would make the figure a lie.
+    """
+    pricing = PricingConfig(enabled=True, price_hp=0.20, price_hc=0.10)
+    series = _hourly(2, in_w=1000.0, out_w=200.0, solar_w=0.0)
+
+    money = compute_energy(series, 3600, pricing)
+
+    assert money["grid_kwh"] == pytest.approx(2.0)
+    assert money["load_kwh"] == pytest.approx(0.4)
+    assert money["net_saving"] < 0
+    assert money["net_saving"] == pytest.approx(0.4 * 0.20 - 2.0 * 0.20)
+
+
+def test_each_bucket_is_valued_at_its_own_tariff() -> None:
+    """HC and HP differ, so a saving must be worth what it actually displaced."""
+    pricing = PricingConfig(
+        enabled=True, price_hp=0.20, price_hc=0.10, hc_start="22:00", hc_end="06:00"
+    )
+    series = [
+        {"ts": "2026-06-01T02:00:00+00:00", "in_w": 0.0, "out_w": 0.0, "solar_w": 1000.0},
+        {"ts": "2026-06-01T12:00:00+00:00", "in_w": 0.0, "out_w": 0.0, "solar_w": 1000.0},
+    ]
+    money = compute_energy(series, 3600, pricing)
+    assert money["solar_kwh"] == pytest.approx(2.0)
+    # One kWh displaced off-peak at 0.10, one on-peak at 0.20 -- not 2 x either.
+    assert money["solar_savings"] == pytest.approx(0.30)
+
+
+# ---------------------------------------------------------------------- #
+# Solar / grid split
+# ---------------------------------------------------------------------- #
+
+
+def test_the_split_is_a_share_of_what_came_in() -> None:
+    """Three parts grid to one part solar, whatever the load happened to do."""
+    series = _hourly(4, in_w=750.0, out_w=1000.0, solar_w=250.0)
+
+    money = compute_energy(series, 3600, PricingConfig(enabled=True))
+
+    assert money["input_kwh"] == pytest.approx(4.0)
+    assert money["solar_share"] == pytest.approx(0.25)
+    assert money["grid_share"] == pytest.approx(0.75)
+
+
+def test_the_two_shares_always_account_for_the_whole() -> None:
+    """Anything else draws a stacked bar that does not fill its own track."""
+    series = _hourly(3, in_w=317.0, out_w=400.0, solar_w=91.0)
+
+    money = compute_energy(series, 3600, PricingConfig(enabled=True))
+
+    assert money["solar_share"] + money["grid_share"] == pytest.approx(1.0, abs=1e-3)
+
+
+def test_a_model_that_never_reports_solar_has_no_split() -> None:
+    """Not 100% grid: a station with no PV sensor is not a station harvesting
+    nothing, and only one of those two supports the claim.
+
+    avg() over an all-NULL column comes back NULL, which is what tells them
+    apart -- coercing that to 0.0 would quietly assert the stronger one.
+    """
+    series = _hourly(2, in_w=500.0, out_w=500.0, solar_w=None)
+
+    money = compute_energy(series, 3600, PricingConfig(enabled=True))
+
+    assert money["solar_reported"] is False
+    assert money["solar_share"] is None
+    assert money["grid_share"] is None
+
+
+def test_a_reported_zero_harvest_is_a_real_hundred_percent_grid() -> None:
+    """The other side of it: a PV-capable station that harvested nothing at
+    night did genuinely run entirely off the wall."""
+    series = _hourly(2, in_w=500.0, out_w=500.0, solar_w=0.0)
+
+    money = compute_energy(series, 3600, PricingConfig(enabled=True))
+
+    assert money["solar_reported"] is True
+    assert money["solar_share"] == pytest.approx(0.0)
+    assert money["grid_share"] == pytest.approx(1.0)
+
+
+def test_a_window_with_no_input_at_all_has_no_split() -> None:
+    """Running the load off the battery with nothing coming in: the ratio is
+    0/0, and a bar has to show that as unknown rather than as either end."""
+    series = _hourly(2, in_w=0.0, out_w=500.0, solar_w=0.0)
+
+    money = compute_energy(series, 3600, PricingConfig(enabled=True))
+
+    assert money["input_kwh"] == 0.0
+    assert money["solar_share"] is None
+    assert money["grid_share"] is None
+
+
+def test_an_empty_series_has_no_split() -> None:
+    money = compute_energy([], 3600, PricingConfig(enabled=True))
+    assert money["solar_share"] is None and money["grid_share"] is None

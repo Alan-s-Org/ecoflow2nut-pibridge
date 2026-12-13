@@ -46,7 +46,21 @@ python3 -m venv "${APP_DIR}/.venv"
 # logging). They are inert unless enabled in config.yaml, so this is safe even if
 # you never turn the web UI on.
 "${APP_DIR}/.venv/bin/pip" install "${APP_DIR}[server]"
+# Home Assistant via MQTT discovery. Inert unless mqtt.enabled is set.
+"${APP_DIR}/.venv/bin/pip" install "${APP_DIR}[mqtt]"
+# The Eve outlet extra (aiohomekit), same deal: inert unless eve.enabled is set.
+# Kept as its own best-effort step because it is the one dependency that has to
+# build on some platforms, and a bridge that will not install because an
+# *optional* outlet driver would not compile is a bad trade.
+if ! "${APP_DIR}/.venv/bin/pip" install "${APP_DIR}[eve]"; then
+    echo "==> NOTE: the optional [eve] extra (aiohomekit) did not install."
+    echo "    Everything else is fine; only 'ecoflow-nut eve ...' needs it."
+fi
 chown -R ecoflow:nut "${APP_DIR}"
+# Put the CLI on PATH. It lives in the venv, which is not on anyone's PATH, so
+# without this every documented 'ecoflow-nut ...' command -- including the ones
+# this script prints below -- fails with "command not found".
+ln -sf "${APP_DIR}/.venv/bin/ecoflow-nut" /usr/local/bin/ecoflow-nut
 
 echo "==> Installing NUT configuration into ${NUT_CONF_DIR}..."
 mkdir -p "${NUT_CONF_DIR}"
@@ -120,4 +134,20 @@ Optional web UI (control dashboard):
   - Open http://<pi-ip>:8080
   - For Postgres history set 'postgres.enabled: true' and a 'dsn' (or
     ECOFLOW_PG_DSN). The aiohttp/asyncpg deps are already installed above.
+
+Optional Home Assistant integration (MQTT discovery):
+  - Set 'mqtt.enabled: true' and 'mqtt.host' to your broker, then restart.
+  - Every sensor and switch appears in HA as one device. No YAML in HA.
+  - Put the broker password in ECOFLOW_MQTT_PASSWORD via a systemd drop-in
+    rather than in config.yaml, which is world-readable in /etc.
+
+Optional Eve outlet (cut ONE downstream load, not the whole AC bank):
+  - Reset the outlet and remove it from Apple Home first: a HomeKit accessory
+    pairs to a single controller, and this makes the bridge that controller.
+  - sudo ecoflow-nut --config /etc/ecoflow-nut/config.yaml eve discover  # -> device_id
+    (sudo: the config and pairing files are not world-readable)
+  - Put device_id + setup_code in the 'eve' section, then 'eve pair'.
+  - Set 'eve.enabled: true' and restart; its tile appears on the dashboard.
+  - eve.adapter defaults to hci1. A second BT dongle is strongly preferred --
+    the EcoFlow link is persistent, and sharing one radio costs telemetry.
 EOF

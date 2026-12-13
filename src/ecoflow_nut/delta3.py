@@ -10,11 +10,26 @@ cross-checked by decoding real captured frames from a sibling device
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
+from . import device_settings as ds
 from . import protocol
+from .device_settings import DeviceSetting
 from .protocol import Packet, ProtoField
+from .state import DeviceState
+
+__all__ = [
+    "DRIVER",
+    "Delta3Driver",
+    "DeviceState",
+    "flow_is_on",
+    "is_display_packet",
+    "merge_display_payload",
+    "set_ac_enabled_packet",
+    "set_dc_enabled_packet",
+    "set_usb_enabled_packet",
+]
 
 # --- DisplayPropertyUpload field numbers (read) ---------------------------- #
 F_ERRCODE = 1
@@ -114,145 +129,89 @@ CONFIG_CMD_ID = 0x11
 CONFIG_VERSION = 0x13
 
 
-@dataclass(slots=True)
-class DeviceState:
-    """Accumulated DELTA 3 telemetry.
+def merge_display_payload(state: DeviceState, payload: bytes) -> None:
+    """Merge a DisplayPropertyUpload protobuf payload into ``state``.
 
-    The device only includes changed fields in each DisplayPropertyUpload, so we
-    merge successive frames into a single rolling state and keep last-known
-    values for fields that are absent in a given frame.
+    The device only includes changed fields in each upload, so absent fields
+    keep their last-known value.
     """
+    fields = protocol.decode_message(payload)
 
-    soc_percent: float | None = None
-    ac_input_watts: float | None = None
-    ac_output_watts: float | None = None
-    input_watts: float | None = None
-    output_watts: float | None = None
-    # Totals across all ports of each type -- what the UI, NUT and the telemetry
-    # store consume.
-    usb_output_watts: float | None = None
-    usbc_output_watts: float | None = None
-    # Per-port readings behind those totals. Held separately because frames are
-    # partial: a frame carrying only port 1 must not wipe what port 2 last
-    # reported, so the totals are recomputed from last-known values rather than
-    # from whatever happened to arrive.
-    usb_a1_watts: float | None = None
-    usb_a2_watts: float | None = None
-    usb_c1_watts: float | None = None
-    usb_c2_watts: float | None = None
-    dc_output_watts: float | None = None
-    ac_input_present: bool | None = None
-    ac_output_on: bool | None = None
-    usb_output_on: bool | None = None
-    dc_output_on: bool | None = None
-    remain_charge_minutes: int | None = None
-    remain_discharge_minutes: int | None = None
-    error_code: int | None = None
-    # Current device settings (see DEVICE_SETTINGS), merged frame by frame.
-    settings: dict[str, int | bool] = field(default_factory=dict)
+    if (v := fields.get(F_CMS_BATT_SOC)) is not None:
+        state.soc_percent = round(float(v), 1)
+    elif (v := fields.get(F_BMS_BATT_SOC)) is not None:
+        state.soc_percent = round(float(v), 1)
 
-    @property
-    def is_complete(self) -> bool:
-        """True once the essential value (SoC) has been seen.
+    if (v := fields.get(F_POW_GET_AC_IN)) is not None:
+        state.ac_input_watts = round(float(v), 1)
+    if (v := fields.get(F_POW_GET_AC_OUT)) is not None:
+        # AC output is reported negative; expose it as a positive load.
+        state.ac_output_watts = round(abs(float(v)), 1)
+    if (v := fields.get(F_POW_IN_SUM_W)) is not None:
+        state.input_watts = round(float(v), 1)
+    if (v := fields.get(F_POW_OUT_SUM_W)) is not None:
+        state.output_watts = round(float(v), 1)
+    _merge_usb(state, fields)
 
-        The DELTA 3 does not include every field in every frame -- notably the
-        AC-charger flag (field 202) is often absent -- so we only require SoC to
-        start publishing. AC presence falls back to AC input watts when the flag
-        has not been seen yet (see ``nut_writer.derive_status``).
-        """
-        return self.soc_percent is not None
+    if (v := fields.get(F_POW_GET_12V)) is not None:
+        state.dc_output_watts = round(abs(float(v)), 1)
 
-    def merge_display_payload(self, payload: bytes) -> None:
-        """Merge a DisplayPropertyUpload protobuf payload into this state."""
-        fields = protocol.decode_message(payload)
+    if (v := fields.get(F_PLUG_IN_INFO_AC_CHARGER_FLAG)) is not None:
+        state.ac_input_present = bool(v)
+    if (v := fields.get(F_FLOW_INFO_AC_OUT)) is not None:
+        state.ac_output_on = flow_is_on(v)
+    if (v := fields.get(F_FLOW_INFO_12V)) is not None:
+        state.dc_output_on = flow_is_on(v)
+    # One master switch drives all four USB ports, so whichever port's flag
+    # a (partial) frame happens to carry answers for the lot.
+    for number in (
+        F_FLOW_INFO_QCUSB1,
+        F_FLOW_INFO_QCUSB2,
+        F_FLOW_INFO_TYPEC1,
+        F_FLOW_INFO_TYPEC2,
+    ):
+        if (v := fields.get(number)) is not None:
+            state.usb_output_on = flow_is_on(v)
 
-        if (v := fields.get(F_CMS_BATT_SOC)) is not None:
-            self.soc_percent = round(float(v), 1)
-        elif (v := fields.get(F_BMS_BATT_SOC)) is not None:
-            self.soc_percent = round(float(v), 1)
+    if (v := fields.get(F_CMS_CHG_REM_TIME)) is not None:
+        state.remain_charge_minutes = int(v)
+    if (v := fields.get(F_CMS_DSG_REM_TIME)) is not None:
+        state.remain_discharge_minutes = int(v)
+    if (v := fields.get(F_ERRCODE)) is not None:
+        state.error_code = int(v)
+    state.settings.update(read_settings(fields))
 
-        if (v := fields.get(F_POW_GET_AC_IN)) is not None:
-            self.ac_input_watts = round(float(v), 1)
-        if (v := fields.get(F_POW_GET_AC_OUT)) is not None:
-            # AC output is reported negative; expose it as a positive load.
-            self.ac_output_watts = round(abs(float(v)), 1)
-        if (v := fields.get(F_POW_IN_SUM_W)) is not None:
-            self.input_watts = round(float(v), 1)
-        if (v := fields.get(F_POW_OUT_SUM_W)) is not None:
-            self.output_watts = round(float(v), 1)
-        self._merge_usb(fields)
 
-        if (v := fields.get(F_POW_GET_12V)) is not None:
-            self.dc_output_watts = round(abs(float(v)), 1)
+def _merge_usb(state: DeviceState, fields: dict[int, Any]) -> None:
+    """Update the per-port USB readings, then recompute the two totals.
 
-        if (v := fields.get(F_PLUG_IN_INFO_AC_CHARGER_FLAG)) is not None:
-            self.ac_input_present = bool(v)
-        if (v := fields.get(F_FLOW_INFO_AC_OUT)) is not None:
-            self.ac_output_on = flow_is_on(v)
-        if (v := fields.get(F_FLOW_INFO_12V)) is not None:
-            self.dc_output_on = flow_is_on(v)
-        # One master switch drives all four USB ports, so whichever port's flag
-        # a (partial) frame happens to carry answers for the lot.
-        for number in (
-            F_FLOW_INFO_QCUSB1,
-            F_FLOW_INFO_QCUSB2,
-            F_FLOW_INFO_TYPEC1,
-            F_FLOW_INFO_TYPEC2,
-        ):
-            if (v := fields.get(number)) is not None:
-                self.usb_output_on = flow_is_on(v)
+    Ports report negative watts (as AC output does); we expose the load as a
+    positive number. The DELTA 3's two USB-A ports are both fast-charge, so
+    they take the first two of the state's four USB-A slots.
+    """
+    for number, attr in (
+        (F_POW_GET_QCUSB1, "usb_a1_watts"),
+        (F_POW_GET_QCUSB2, "usb_a2_watts"),
+        (F_POW_GET_TYPEC1, "usb_c1_watts"),
+        (F_POW_GET_TYPEC2, "usb_c2_watts"),
+    ):
+        if (v := fields.get(number)) is not None:
+            setattr(state, attr, round(abs(float(v)), 1))
+    state.recompute_usb_totals()
 
-        if (v := fields.get(F_CMS_CHG_REM_TIME)) is not None:
-            self.remain_charge_minutes = int(v)
-        if (v := fields.get(F_CMS_DSG_REM_TIME)) is not None:
-            self.remain_discharge_minutes = int(v)
-        if (v := fields.get(F_ERRCODE)) is not None:
-            self.error_code = int(v)
-        self.settings.update(read_settings(fields))
 
-    def _merge_usb(self, fields: dict[int, Any]) -> None:
-        """Update the per-port USB readings, then recompute the two totals.
-
-        Ports report negative watts (as AC output does); we expose the load as a
-        positive number. Totals are summed from last-known per-port values so a
-        partial frame cannot zero a port it simply did not mention.
-        """
-        for number, attr in (
-            (F_POW_GET_QCUSB1, "usb_a1_watts"),
-            (F_POW_GET_QCUSB2, "usb_a2_watts"),
-            (F_POW_GET_TYPEC1, "usb_c1_watts"),
-            (F_POW_GET_TYPEC2, "usb_c2_watts"),
-        ):
-            if (v := fields.get(number)) is not None:
-                setattr(self, attr, round(abs(float(v)), 1))
-
-        for total, ports in (
-            ("usb_output_watts", (self.usb_a1_watts, self.usb_a2_watts)),
-            ("usbc_output_watts", (self.usb_c1_watts, self.usb_c2_watts)),
-        ):
-            # Stay None until at least one port of that type has been seen, so
-            # "not reported" reads differently from "reported zero".
-            if any(p is not None for p in ports):
-                setattr(self, total, round(sum(p or 0.0 for p in ports), 1))
-
-    def is_display_packet(self, packet: Packet) -> bool:
-        return (
-            packet.src == DISPLAY_SRC
-            and packet.cmd_set == DISPLAY_CMD_SET
-            and packet.cmd_id == DISPLAY_CMD_ID
-        )
+def is_display_packet(packet: Packet) -> bool:
+    return (
+        packet.src == DISPLAY_SRC
+        and packet.cmd_set == DISPLAY_CMD_SET
+        and packet.cmd_id == DISPLAY_CMD_ID
+    )
 
 
 def _config_packet(field_number: int, enabled: bool) -> Packet:
-    return _config_varint_packet(field_number, 1 if enabled else 0)
-
-
-def _config_varint_packet(field_number: int, value: int) -> Packet:
-    return _config_fields_packet([ProtoField(field_number, protocol.WIRE_VARINT, value)])
-
-
-def _config_fields_packet(fields: list[ProtoField]) -> Packet:
-    payload = protocol.encode_message(fields)
+    payload = protocol.encode_message(
+        [ProtoField(field_number, protocol.WIRE_VARINT, 1 if enabled else 0)]
+    )
     return Packet(
         src=CONFIG_SRC,
         dst=CONFIG_DST,
@@ -283,105 +242,50 @@ def set_dc_enabled_packet(enabled: bool) -> Packet:
 # --- Device settings (ConfigWrite) ----------------------------------------- #
 # Field numbers read from the serialized ``pd335_sys.proto`` descriptor in
 # ha-ef-ble (``pd335_sys_pb2.py``): ConfigWrite to set, DisplayPropertyUpload to
-# read the current value back. Like the output toggles above, they are verified
-# against the proto, not yet against a real unit.
+# read the current value back. Like the output toggles above, verified against
+# the proto, not yet on a real unit.
 CFG_ENERGY_BACKUP = 43  # nested CfgEnergyBackup {1: energy_backup_en, 2: start_soc}
 CFG_AC_IN_CHG_MODE = 125
-AC_IN_CHG_MODE_SELF_DEF_POW = 0  # "custom power": required for the W setting to stick
+AC_IN_CHG_MODE_SELF_DEF_POW = 0  # "custom power": needed for the W setting to stick
 
 
 @dataclass(frozen=True, slots=True)
-class DeviceSetting:
-    """One writable DELTA 3 setting.
+class _Cfg:
+    """Where one setting lives in ConfigWrite and in DisplayPropertyUpload."""
 
-    ``field_number`` is the ConfigWrite field (inside ``parent`` when the setting
-    lives in a nested message); ``extra`` are sibling fields always sent with it;
-    ``read_field`` is where DisplayPropertyUpload reports the current value.
-    """
-
-    key: str
-    proto_name: str
-    field_number: int
-    kind: str  # "int" | "bool"
-    label: str
-    read_field: int | None = None
-    minimum: int = 0
-    maximum: int = 1
-    unit: str = ""
-    help: str = ""
+    field: int
+    read: int | None
     parent: int | None = None
     extra: tuple[tuple[int, int], ...] = ()
 
 
-# Ranges are the ones the EcoFlow app allows on a DELTA 3.
-DEVICE_SETTINGS: tuple[DeviceSetting, ...] = (
-    DeviceSetting(
-        "max_charge_percent",
-        "cfg_max_chg_soc",
-        33,
-        "int",
-        "Limite de charge max",
-        270,
-        50,
-        100,
-        "%",
-        "La batterie s'arrête de charger à ce niveau.",
-    ),
-    DeviceSetting(
-        "min_discharge_percent",
-        "cfg_min_dsg_soc",
-        34,
-        "int",
-        "Réserve de décharge min",
-        271,
-        0,
-        30,
-        "%",
-        "Les sorties se coupent sous ce niveau.",
-    ),
+SETTINGS: tuple[DeviceSetting, ...] = (
+    ds.MAX_CHARGE,
+    ds.MIN_DISCHARGE,
     DeviceSetting(
         "ac_charge_watts",
-        "cfg_plug_in_info_ac_in_chg_pow_max",
-        54,
         "int",
         "Puissance de charge secteur",
-        209,
         100,
         1500,
         "W",
-        extra=((CFG_AC_IN_CHG_MODE, AC_IN_CHG_MODE_SELF_DEF_POW),),
     ),
     DeviceSetting(
         "ac_standby_minutes",
-        "cfg_ac_standby_time",
-        10,
         "int",
         "Mise en veille AC",
-        19,
         0,
         1440,
         "min",
         "0 = jamais. À laisser à 0 pour des serveurs.",
     ),
     DeviceSetting(
-        "dc_standby_minutes",
-        "cfg_dc_standby_time",
-        11,
-        "int",
-        "Mise en veille DC",
-        20,
-        0,
-        1440,
-        "min",
-        "0 = jamais.",
+        "dc_standby_minutes", "int", "Mise en veille DC", 0, 1440, "min", "0 = jamais."
     ),
     DeviceSetting(
         "device_standby_minutes",
-        "cfg_dev_standby_time",
-        13,
         "int",
         "Mise en veille de l'appareil",
-        17,
         0,
         1440,
         "min",
@@ -389,11 +293,8 @@ DEVICE_SETTINGS: tuple[DeviceSetting, ...] = (
     ),
     DeviceSetting(
         "screen_off_seconds",
-        "cfg_screen_off_time",
-        12,
         "int",
         "Extinction de l'écran",
-        18,
         0,
         1800,
         "s",
@@ -401,107 +302,107 @@ DEVICE_SETTINGS: tuple[DeviceSetting, ...] = (
     ),
     DeviceSetting(
         "output_memory",
-        "cfg_output_power_off_memory",
-        141,
         "bool",
         "Mémoire des sorties",
-        147,
         help="Rallume les sorties dans leur dernier état après un redémarrage.",
     ),
-    DeviceSetting(
-        "energy_backup",
-        "cfg_energy_backup.energy_backup_en",
-        1,
-        "bool",
-        "Réserve de secours",
-        7,
-        parent=CFG_ENERGY_BACKUP,
-    ),
-    DeviceSetting(
-        "energy_backup_percent",
-        "cfg_energy_backup.energy_backup_start_soc",
-        2,
-        "int",
-        "Seuil de la réserve de secours",
-        8,
-        0,
-        100,
-        "%",
-        parent=CFG_ENERGY_BACKUP,
-        extra=((1, 1),),
-    ),
-    DeviceSetting(
-        "xboost",
-        "cfg_xboost_en",
-        25,
-        "bool",
-        "X-Boost",
-        25,
-        help="Laisse tourner un appareil trop gourmand en baissant la tension.",
-    ),
-    DeviceSetting("beep", "cfg_beep_en", 9, "bool", "Bip", 195),
+    ds.ENERGY_BACKUP,
+    ds.ENERGY_BACKUP_PERCENT,
+    DeviceSetting("xboost", "bool", "X-Boost"),
+    DeviceSetting("beep", "bool", "Bip"),
 )
 
-DEVICE_SETTINGS_BY_KEY = {s.key: s for s in DEVICE_SETTINGS}
+_CFG: dict[str, _Cfg] = {
+    "max_charge_percent": _Cfg(33, 270),  # cfg_max_chg_soc / cms_max_chg_soc
+    "min_discharge_percent": _Cfg(34, 271),  # cfg_min_dsg_soc / cms_min_dsg_soc
+    # cfg_plug_in_info_ac_in_chg_pow_max, sent with cfg_ac_in_chg_mode = custom
+    "ac_charge_watts": _Cfg(
+        54, 209, extra=((CFG_AC_IN_CHG_MODE, AC_IN_CHG_MODE_SELF_DEF_POW),)
+    ),
+    "ac_standby_minutes": _Cfg(10, 19),
+    "dc_standby_minutes": _Cfg(11, 20),
+    "device_standby_minutes": _Cfg(13, 17),
+    "screen_off_seconds": _Cfg(12, 18),
+    "output_memory": _Cfg(141, 147),  # cfg_output_power_off_memory
+    "energy_backup": _Cfg(1, 7, parent=CFG_ENERGY_BACKUP),
+    "energy_backup_percent": _Cfg(2, 8, parent=CFG_ENERGY_BACKUP, extra=((1, 1),)),
+    "xboost": _Cfg(25, 25),
+    "beep": _Cfg(9, 195),  # cfg_beep_en / en_beep
+}
 
-
-def coerce_setting_value(setting: DeviceSetting, value: Any) -> int:
-    """Validate a value for ``setting`` and return the varint to send."""
-    if setting.kind == "bool":
-        if isinstance(value, bool):
-            return int(value)
-        if isinstance(value, str) and value.lower() in ("on", "off", "true", "false"):
-            return int(value.lower() in ("on", "true"))
-        raise ValueError(f"{setting.key}: expected on/off")
-    if isinstance(value, bool):
-        raise ValueError(f"{setting.key}: expected a number")
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{setting.key}: expected a whole number") from None
-    if not setting.minimum <= number <= setting.maximum:
-        raise ValueError(
-            f"{setting.key}: must be between {setting.minimum} and {setting.maximum}"
-        )
-    return number
+# Label the settings' read-back fields in the 'read --raw' dump too.
+SETTING_READ_FIELDS = {c.read: key for key, c in _CFG.items() if c.read is not None}
+DISPLAY_FIELD_NAMES.update({n: f"setting.{k}" for n, k in SETTING_READ_FIELDS.items()})
 
 
 def setting_packet(key: str, value: Any) -> Packet:
-    """Build the ConfigWrite packet for one device setting.
-
-    Raises ValueError for an unknown key or a value out of range.
-    """
-    setting = DEVICE_SETTINGS_BY_KEY.get(key)
-    if setting is None:
-        raise ValueError(f"unknown device setting: {key}")
-    number = coerce_setting_value(setting, value)
-    fields = [ProtoField(n, protocol.WIRE_VARINT, v) for n, v in setting.extra]
-    fields.append(ProtoField(setting.field_number, protocol.WIRE_VARINT, number))
-    if setting.parent is not None:
+    """Build the ConfigWrite packet for one setting. ValueError if invalid."""
+    setting = ds.find(SETTINGS, key)
+    number = ds.coerce_value(setting, value)
+    cfg = _CFG[key]
+    fields = [ProtoField(n, protocol.WIRE_VARINT, v) for n, v in cfg.extra]
+    fields.append(ProtoField(cfg.field, protocol.WIRE_VARINT, number))
+    if cfg.parent is not None:
         fields = [
-            ProtoField(setting.parent, protocol.WIRE_LEN, protocol.encode_message(fields))
+            ProtoField(cfg.parent, protocol.WIRE_LEN, protocol.encode_message(fields))
         ]
-    return _config_fields_packet(fields)
+    return Packet(
+        src=CONFIG_SRC,
+        dst=CONFIG_DST,
+        cmd_set=CONFIG_CMD_SET,
+        cmd_id=CONFIG_CMD_ID,
+        payload=protocol.encode_message(fields),
+        dsrc=0x01,
+        ddst=0x01,
+        version=CONFIG_VERSION,
+    )
 
 
 def read_settings(fields: dict[int, Any]) -> dict[str, int | bool]:
     """Current setting values present in one DisplayPropertyUpload."""
+    kinds = {s.key: s.kind for s in SETTINGS}
     out: dict[str, int | bool] = {}
-    for setting in DEVICE_SETTINGS:
-        if setting.read_field is None:
-            continue
-        value = fields.get(setting.read_field)
+    for number, key in SETTING_READ_FIELDS.items():
+        value = fields.get(number)
         if value is None or isinstance(value, bytes | bytearray | float):
             continue
-        out[setting.key] = bool(value) if setting.kind == "bool" else int(value)
+        out[key] = bool(value) if kinds[key] == "bool" else int(value)
     return out
 
 
-# Label the settings' read-back fields in the 'read --raw' dump too.
-DISPLAY_FIELD_NAMES.update(
-    {
-        s.read_field: s.proto_name.removeprefix("cfg_")
-        for s in DEVICE_SETTINGS
-        if s.read_field
-    }
-)
+@dataclass(frozen=True, slots=True)
+class Delta3Driver:
+    """The DELTA 3 (``pd335``) protocol as a device driver."""
+
+    name: str = "delta3"
+    packet_version: int = 3
+    # The captured frames in tests/data carry a non-zero seq[0] and only decode
+    # to sensible telemetry once de-obfuscated, so this family does XOR.
+    xor_payload: bool = True
+    #: One periodic frame, which the device expects acknowledged.
+    ack_frames: bool = True
+
+    def handle_packet(self, state: DeviceState, packet: Packet) -> bool:
+        if not is_display_packet(packet):
+            return False
+        merge_display_payload(state, packet.payload)
+        return True
+
+    def output_packet(self, kind: str, enabled: bool) -> Packet:
+        if kind == "ac":
+            return set_ac_enabled_packet(enabled)
+        if kind == "usb":
+            return set_usb_enabled_packet(enabled)
+        if kind == "dc":
+            return set_dc_enabled_packet(enabled)
+        raise ValueError(f"unknown output: {kind}")
+
+    @property
+    def settings(self) -> tuple[DeviceSetting, ...]:
+        return SETTINGS
+
+    def setting_packet(self, key: str, value: Any, state: DeviceState) -> Packet:
+        return setting_packet(key, value)
+
+
+DRIVER = Delta3Driver()

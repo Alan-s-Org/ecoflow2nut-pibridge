@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from .config import PostgresConfig
-from .delta3 import DeviceState
+from .state import DeviceState
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     import asyncpg
@@ -35,6 +35,7 @@ _METRIC_COLUMNS = (
     "usbc_output_watts",
     "input_watts",
     "output_watts",
+    "solar_input_watts",
     "runtime_seconds",
 )
 
@@ -125,11 +126,18 @@ class TelemetryStore:
                 ac_output_on       boolean,
                 remain_charge_min  integer,
                 remain_discharge_min integer,
-                error_code         integer
+                error_code         integer,
+                solar_input_watts  real
             );
             CREATE INDEX IF NOT EXISTS {self._table}_device_ts_idx
                 ON {self._table} (device, ts DESC);
             """)
+        # CREATE TABLE IF NOT EXISTS leaves an existing table untouched, so a
+        # database from an older version needs metrics added after the fact.
+        await self._pool.execute(
+            f"ALTER TABLE {self._table} "
+            "ADD COLUMN IF NOT EXISTS solar_input_watts real"
+        )
 
     async def record(
         self,
@@ -156,9 +164,11 @@ class TelemetryStore:
                     device, soc_percent, ac_input_watts, ac_output_watts,
                     usb_output_watts, usbc_output_watts, input_watts, output_watts,
                     runtime_seconds, status, ac_input_present, ac_output_on,
-                    remain_charge_min, remain_discharge_min, error_code
+                    remain_charge_min, remain_discharge_min, error_code,
+                    solar_input_watts
                 ) VALUES (
-                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
+                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                    $15, $16
                 )
                 """,
                 device,
@@ -176,6 +186,7 @@ class TelemetryStore:
                 state.remain_charge_minutes,
                 state.remain_discharge_minutes,
                 state.error_code,
+                state.solar_input_watts,
             )
         except Exception as exc:  # noqa: BLE001 - logging must never crash the poll
             log.warning("db.record_failed", error=str(exc))
@@ -245,7 +256,8 @@ class TelemetryStore:
             SELECT
                 date_bin(make_interval(secs => $2), ts, 'epoch') AS bucket,
                 avg(ac_input_watts)::real AS in_w,
-                avg(ac_output_watts)::real AS out_w
+                avg(ac_output_watts)::real AS out_w,
+                avg(solar_input_watts)::real AS solar_w
             FROM {self._table}
             WHERE device = $1 AND ts >= to_timestamp($3) AND ts < to_timestamp($4)
             GROUP BY bucket
@@ -257,7 +269,12 @@ class TelemetryStore:
             end,
         )
         return [
-            {"ts": r["bucket"].isoformat(), "in_w": r["in_w"], "out_w": r["out_w"]}
+            {
+                "ts": r["bucket"].isoformat(),
+                "in_w": r["in_w"],
+                "out_w": r["out_w"],
+                "solar_w": r["solar_w"],
+            }
             for r in rows
         ]
 

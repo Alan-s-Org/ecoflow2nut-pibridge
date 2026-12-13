@@ -66,54 +66,110 @@ def test_nhc_garbage_raises():
         weather.parse_nhc({"oops": 1}, LAT, LON, 600)
 
 
-def _hourly(codes, gusts):
-    return {
+# 2026-09-01 00:00 local at UTC-4, as Open-Meteo returns it with
+# timezone=auto&timeformat=unixtime.
+T0 = 1788235200
+OFFSET = -4 * 3600
+
+
+def _hourly(codes, gusts, gti=None, sunshine=None):
+    n = len(codes)
+    data = {
+        "utc_offset_seconds": OFFSET,
         "hourly": {
-            "time": [f"2026-09-01T{h:02d}:00" for h in range(len(codes))],
+            "time": [T0 + h * 3600 for h in range(n)],
             "weather_code": codes,
             "wind_gusts_10m": gusts,
-        }
+            "global_tilted_irradiance": gti if gti is not None else [None] * n,
+        },
     }
+    if sunshine is not None:
+        data["daily"] = {
+            "time": [T0 + d * 86400 for d in range(len(sunshine))],
+            "sunshine_duration": sunshine,
+        }
+    return data
 
 
-def test_open_meteo_thunderstorm():
-    data = _hourly([1, 2, 95], [20, 25, 30])
-    reasons = weather.parse_open_meteo(data, gust_threshold_kmh=70, thunderstorms=True)
-    assert len(reasons) == 1 and "orage" in reasons[0]
-
-
-def test_open_meteo_thunderstorm_can_be_ignored():
-    data = _hourly([95], [20])
-    assert (
-        weather.parse_open_meteo(data, gust_threshold_kmh=70, thunderstorms=False) == []
+def _om(data, now=T0, hours=24, gust=70, storms=True):
+    return weather.parse_open_meteo(
+        data, now=now, forecast_hours=hours, gust_threshold_kmh=gust, thunderstorms=storms
     )
 
 
+def test_open_meteo_thunderstorm():
+    reasons = _om(_hourly([1, 2, 95], [20, 25, 30]))
+    assert reasons == ["Open-Meteo : orage prévu (01/09 02h)"]
+
+
+def test_open_meteo_thunderstorm_can_be_ignored():
+    assert _om(_hourly([95], [20]), storms=False) == []
+
+
 def test_open_meteo_gusts():
-    data = _hourly([3, 3], [40, 85.4])
-    reasons = weather.parse_open_meteo(data, gust_threshold_kmh=70, thunderstorms=True)
-    assert reasons == ["Open-Meteo : rafales 85 km/h (2026-09-01T01:00 UTC)"]
+    reasons = _om(_hourly([3, 3], [40, 85.4]))
+    assert reasons == ["Open-Meteo : rafales 85 km/h (01/09 01h)"]
+
+
+def test_open_meteo_ignores_hours_past_the_horizon():
+    codes = [0] * 30 + [95]
+    assert _om(_hourly(codes, [10] * 31), hours=24) == []
+    assert _om(_hourly(codes, [10] * 31), hours=36)
 
 
 def test_open_meteo_calm():
-    data = _hourly([0, 1, None], [10, None, 12])
-    assert weather.parse_open_meteo(data, gust_threshold_kmh=70, thunderstorms=True) == []
+    assert _om(_hourly([0, 1, None], [10, None, 12])) == []
+
+
+def test_solar_forecast_matches_the_dashboard_format():
+    gti = [0] * 6 + [100, 500, 800] + [0] * 63  # 72 h
+    data = _hourly([0] * 72, [10] * 72, gti=gti, sunshine=[21600, 3600, None])
+    cfg = _cfg(solar_kwp=1.0, solar_performance_ratio=0.8)
+    f = weather.parse_solar(data, cfg, now=T0 + 1800)
+    assert f["source"] == "open-meteo"
+    assert len(f["hours"]) == 48
+    assert f["hours"][7] == {"t": T0 + 7 * 3600, "pv_w": 400}
+    assert f["days"][0] == {"date": "2026-09-01", "pv_kwh": 1.12, "sun_hours": 6.0}
+    assert f["days"][2]["sun_hours"] is None
+    assert f["assumptions"]["kwp"] == 1.0
+
+
+def test_solar_forecast_without_panels_still_gives_sunshine():
+    data = _hourly([0] * 24, [10] * 24, gti=[300] * 24, sunshine=[36000])
+    f = weather.parse_solar(data, _cfg(), now=T0)
+    assert f["hours"][0]["pv_w"] is None
+    assert f["days"][0] == {"date": "2026-09-01", "pv_kwh": None, "sun_hours": 10.0}
 
 
 def test_check_sources_isolates_a_failing_source():
     def fetch(url):
         if "nhc" in url:
             raise OSError("no route")
-        return _hourly([95], [10])
+        return _hourly([95], [10], sunshine=[3600])
 
-    results = weather.check_sources(_cfg(), fetch=fetch)
-    by_name = {r.name: r for r in results}
+    check = weather.check_sources(_cfg(), fetch=fetch, now=T0)
+    by_name = {r.name: r for r in check.results}
     assert by_name["nhc"].ok is False
     assert by_name["open_meteo"].ok and by_name["open_meteo"].reasons
+    assert check.solar is not None
 
 
 def test_check_sources_needs_coordinates():
-    assert weather.check_sources(_cfg(latitude=None), fetch=lambda u: {}) == []
+    assert weather.check_sources(_cfg(latitude=None), fetch=lambda u: {}).results == []
+
+
+def test_one_open_meteo_call_asks_for_weather_and_sun():
+    url = weather.open_meteo_url(_cfg(solar_tilt=20, solar_azimuth=-10))
+    for part in (
+        "weather_code",
+        "wind_gusts_10m",
+        "global_tilted_irradiance",
+        "sunshine_duration",
+        "tilt=20",
+        "azimuth=-10",
+        "timeformat=unixtime",
+    ):
+        assert part in url
 
 
 ALERT = [

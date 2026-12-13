@@ -14,6 +14,7 @@ DEFAULT_CONTROL_SOCKET = "/var/run/nut/ecoflow-nut.sock"
 # Environment overrides for secrets, so they need not live in the YAML file.
 ENV_WEB_TOKEN = "ECOFLOW_WEB_TOKEN"
 ENV_PG_DSN = "ECOFLOW_PG_DSN"
+ENV_MQTT_PASSWORD = "ECOFLOW_MQTT_PASSWORD"
 
 
 @dataclass(slots=True)
@@ -26,6 +27,18 @@ class EcoflowConfig:
     # handshake. encrypt_type "auto" reads it from the BLE advertisement.
     encrypt_type: str | int = "auto"
     user_id: str = ""
+    # Override the frame version used for control and authentication. None uses
+    # the driver's default (2 for the DELTA 2 generation, 3 for the DELTA 3).
+    # Sending the wrong version makes a device drop the connection during
+    # authentication rather than reply, so ``ecoflow-nut probe`` sweeps this.
+    packet_version: int | None = None
+    # Echo each recognised telemetry frame back to the device? None uses the
+    # driver's default: on for the DELTA 3, which sends one periodic frame and
+    # expects it acknowledged, off for the DELTA 2 generation, which streams
+    # several heartbeats a second on its own timer -- there, echoing puts
+    # several full-size writes per second onto the link for no benefit. Set
+    # true if a model turns out to stop streaming without it.
+    ack_frames: bool | None = None
 
 
 @dataclass(slots=True)
@@ -66,6 +79,16 @@ class NutConfig:
     input_transfer_low: int = 200
     input_transfer_high: int = 250
     ac_input_present_min_watts: int = 10
+    # Minimum seconds between rewrites of the dummy-ups state file. The
+    # DELTA 2 generation streams several subsystem heartbeats per second,
+    # and rewriting on each one is pure waste: NUT's own dummy-ups driver
+    # re-reads at ups.conf's pollinterval (2s by default). A status change
+    # is always published immediately, whatever this is set to.
+    min_write_interval_seconds: float = 2.0
+    # Volts at the AC input above which the mains count as present, on models
+    # that measure it (the DELTA 2 generation). Well below any nominal supply
+    # (100/120/230 V) and well above sensor noise.
+    ac_input_present_min_volts: int = 50
     thresholds: NutThresholds = field(default_factory=NutThresholds)
     static_values: NutStaticValues = field(default_factory=NutStaticValues)
 
@@ -252,12 +275,44 @@ class PricingConfig:
 
 
 @dataclass(slots=True)
-class WeatherGuardConfig:
-    """Storm mode: charge to 100 % when severe weather is forecast.
+class MqttConfig:
+    """Publish to MQTT with Home Assistant discovery.
 
-    Disabled by default. Needs the site's ``latitude`` / ``longitude``. Sources
-    are NHC (active tropical systems) and Open-Meteo (thunderstorms, gusts);
-    both are free and keyless. See ``weather.py``.
+    Disabled by default. When enabled the bridge announces itself once as a
+    single HA *device* carrying every sensor and switch, then publishes one
+    retained JSON state message per update -- so HA sees the current values the
+    moment it subscribes, without waiting for the next reading.
+
+    The broker credentials may come from the environment instead of this file
+    (``ECOFLOW_MQTT_PASSWORD``), which matters because config.yaml lives
+    world-readable in /etc.
+    """
+
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 1883
+    username: str = ""
+    password: str = ""
+    # Where this bridge's own topics live.
+    base_topic: str = "ecoflow"
+    # HA's discovery root. Only change it if you changed it in HA.
+    discovery_prefix: str = "homeassistant"
+    # Identifies the device in HA and namespaces the topics. Defaults to the
+    # NUT device name so two stations on one broker never collide.
+    device_id: str = ""
+    client_id: str = "ecoflow-nut-bridge"
+    keepalive_seconds: int = 60
+    tls: bool = False
+
+
+@dataclass(slots=True)
+class WeatherGuardConfig:
+    """Storm mode and solar forecast, from free keyless weather sources.
+
+    Storm mode raises the charge limit to 100 % while severe weather is
+    forecast; the same Open-Meteo call also feeds the dashboard's solar
+    forecast. Disabled by default; needs the site's ``latitude``/``longitude``.
+    See ``weather.py``.
     """
 
     enabled: bool = False
@@ -281,6 +336,14 @@ class WeatherGuardConfig:
     # AC charging power to set per profile (W). None leaves it untouched.
     storm_ac_charge_watts: int | None = None
     normal_ac_charge_watts: int | None = None
+    # Solar forecast: panel peak power (kWp), tilt (deg from horizontal) and
+    # azimuth (Open-Meteo convention: 0 = south, -90 = east, 90 = west). With no
+    # kWp the forecast still gives sunshine hours, but no watts.
+    solar_kwp: float | None = None
+    solar_tilt: float = 15.0
+    solar_azimuth: float = 0.0
+    # Share of the panels' rated output that reaches the battery.
+    solar_performance_ratio: float = 0.8
     state_file: str = "/var/lib/ecoflow-nut/weather-state.json"
 
 
@@ -297,6 +360,7 @@ class Config:
     postgres: PostgresConfig = field(default_factory=PostgresConfig)
     sqlite: SqliteConfig = field(default_factory=SqliteConfig)
     pricing: PricingConfig = field(default_factory=PricingConfig)
+    mqtt: MqttConfig = field(default_factory=MqttConfig)
     weather: WeatherGuardConfig = field(default_factory=WeatherGuardConfig)
     # Local control socket: the running daemon listens here so the CLI can send
     # output commands over the daemon's existing BLE connection (the device only
@@ -313,6 +377,45 @@ def _filter(cls: type, data: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in data.items() if k in names}
 
 
+# Values carried straight over from the shipped example configs. Left in place
+# they fail far from the cause -- a placeholder MAC surfaces as "device not
+# found during scan", which reads like a radio or range problem.
+_PLACEHOLDERS = ("AA:BB:CC:DD:EE:FF", "REPLACE-WITH-FULL-SERIAL", "REPLACE-WITH-USER-ID")
+
+
+def _validate_ecoflow(ecoflow: EcoflowConfig) -> None:
+    """Reject values that would fail later, far from their cause."""
+    for key in ("mac", "serial", "user_id"):
+        value = str(getattr(ecoflow, key) or "")
+        if value.upper() in _PLACEHOLDERS or value.upper().startswith("REPLACE-WITH"):
+            raise ValueError(
+                f"config: 'ecoflow.{key}' is still the example placeholder "
+                f"({value!r}). Fill in your own device's value -- find the MAC "
+                "with 'ecoflow-nut scan', the serial on the unit's sticker."
+            )
+        if key != "user_id" and "XXXX" in value.upper():
+            raise ValueError(
+                f"config: 'ecoflow.{key}' still contains the example 'XXXX' "
+                f"placeholder ({value!r}); fill in your own device's value."
+            )
+        # Authentication hashes user_id + serial as ASCII. A stray non-ASCII
+        # character -- easily typed by accident while editing, and invisible in
+        # a terminal -- otherwise blows up mid-handshake as a UnicodeEncodeError
+        # rather than pointing at the config.
+        if not value.isascii():
+            bad = "".join(sorted({c for c in value if not c.isascii()}))
+            raise ValueError(
+                f"config: 'ecoflow.{key}' contains non-ASCII character(s) {bad!r} "
+                f"({value!r}). Retype the value -- it is used verbatim for "
+                "authentication and must be plain ASCII."
+            )
+        if value != value.strip():
+            raise ValueError(
+                f"config: 'ecoflow.{key}' has leading or trailing whitespace "
+                f"({value!r}); it is used verbatim for authentication."
+            )
+
+
 def load_config(path: str | Path) -> Config:
     """Load and validate configuration from a YAML file."""
     raw = yaml.safe_load(Path(path).read_text()) or {}
@@ -321,6 +424,7 @@ def load_config(path: str | Path) -> Config:
     if not eco_raw or not eco_raw.get("mac"):
         raise ValueError("config: 'ecoflow.mac' is required")
     ecoflow = EcoflowConfig(**_filter(EcoflowConfig, eco_raw))
+    _validate_ecoflow(ecoflow)
 
     ble = BleConfig(**_filter(BleConfig, raw.get("ble", {})))
 
@@ -350,7 +454,12 @@ def load_config(path: str | Path) -> Config:
 
     sqlite = SqliteConfig(**_filter(SqliteConfig, raw.get("sqlite", {})))
     pricing = PricingConfig(**_filter(PricingConfig, raw.get("pricing", {})))
+
+    mqtt = MqttConfig(**_filter(MqttConfig, raw.get("mqtt", {})))
     weather = WeatherGuardConfig(**_filter(WeatherGuardConfig, raw.get("weather", {})))
+    mqtt.password = os.environ.get(ENV_MQTT_PASSWORD, mqtt.password)
+    if not mqtt.device_id:
+        mqtt.device_id = nut.device_name
 
     return Config(
         ecoflow=ecoflow,
@@ -363,8 +472,9 @@ def load_config(path: str | Path) -> Config:
         web=web,
         postgres=postgres,
         sqlite=sqlite,
-        pricing=pricing,
+        mqtt=mqtt,
         weather=weather,
+        pricing=pricing,
         control_socket_path=raw.get("control_socket_path", DEFAULT_CONTROL_SOCKET),
         settings_file=raw.get("settings_file", "/var/lib/ecoflow-nut/settings.json"),
     )

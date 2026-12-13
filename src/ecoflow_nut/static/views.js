@@ -34,25 +34,222 @@ function setPort(id, kind, text, title) {
 }
 
 /** Each port reports a real flow flag; watts are shown alongside when drawing. */
-function portState(on, watts, awaiting) {
-  if (on == null) return ["unknown", "?", awaiting];
+function portState(on, watts, unknownNote) {
   const w = Math.round(watts ?? 0);
+  // Not every model reports a switch state for every port -- the DELTA 2
+  // generation sends no USB flag at all. Keep the LED honestly unknown rather
+  // than inferring one, but still show a draw we do know about: "? · 12W" is
+  // far more use than a bare "?" that reads like a broken tile.
+  if (on == null) return ["unknown", w > 0 ? `? · ${w}W` : "?", unknownNote];
   if (!on) return ["off", "OFF", ""];
   return ["on", w > 0 ? `ON · ${w}W` : "ON · idle", ""];
 }
 
+// Battery geometry, mirroring the SVG in index.html.
+const ORB = { top: 96, bottom: 204, left: 126, right: 234 };
+
+/** Fill the battery to `pct`, with a gently curved surface. */
+function orbSurface(pct) {
+  const span = ORB.bottom - ORB.top;
+  const level = ORB.bottom - (Math.max(0, Math.min(100, pct ?? 0)) / 100) * span;
+  // Flatten the wave as the battery empties or fills, so the surface never
+  // bulges outside the circle at the extremes.
+  const wave = Math.min(5, (ORB.bottom - level) / 6, (level - ORB.top) / 6);
+  const mid = (ORB.left + ORB.right) / 2;
+  return `M ${ORB.left} ${level} Q ${(ORB.left + mid) / 2} ${level - wave} ${mid} ${level}` +
+    ` T ${ORB.right} ${level} V ${ORB.bottom} H ${ORB.left} Z`;
+}
+
+function flowNode(circleId, valueId, wireId, watts, { absent = false } = {}) {
+  const node = el(circleId), value = el(valueId), wire = el(wireId);
+  if (!node) return;
+  const w = watts == null ? null : Math.round(watts);
+  // null means the model does not report this port at all, which is not the
+  // same as it reporting zero.
+  value.textContent = absent || w == null ? "–" : `${w}W`;
+  const live = w != null && w > 0;
+  node.classList.toggle("on", live);
+  wire?.classList.toggle("active", live);
+}
+
+/** Power into (+) or out of (-) the battery, and where the figure came from.
+ *
+ * The BMS reports the pack's own volts and amps, and that product is the
+ * answer whenever it is there. Inputs-minus-outputs is a poor substitute: on
+ * an E2000 taking solar it claimed +112 W while the pack was actually drawing
+ * about 46 W, the difference being conversion loss the ports cannot see.
+ *
+ * Zero from this source is a real zero -- an idle pack -- so it is trusted as
+ * one. That is not true of every field the BMS sends: input_watts and
+ * output_watts are dead on this firmware, which is why the driver reads volts
+ * and amps instead and leaves battery_watts null when it cannot.
+ */
+function batteryFlow(s) {
+  if (s.battery_watts != null) return { watts: s.battery_watts, measured: true };
+  const inferred = netFlow(s);
+  return inferred == null ? null : { watts: inferred, measured: false };
+}
+
+/** Inputs minus outputs, in watts. Positive means the battery is gaining. */
+function netFlow(s) {
+  const parts = [
+    s.ac_input_watts, s.solar_input_watts,
+    s.ac_output_watts, s.dc_output_watts, s.usb_output_watts, s.usbc_output_watts,
+  ];
+  if (parts.every(v => v == null)) return null;
+  const supply = (s.ac_input_watts ?? 0) + (s.solar_input_watts ?? 0);
+  const draw = (s.ac_output_watts ?? 0) + (s.dc_output_watts ?? 0)
+    + (s.usb_output_watts ?? 0) + (s.usbc_output_watts ?? 0);
+  return supply - draw;
+}
+
+// Below this the battery is neither charging nor draining in any meaningful
+// sense: conversion losses and rounding alone move the figure by a watt or two,
+// and a meter that flips its label on that noise is worse than no meter.
+const FLOW_DEADBAND_W = 8;
+
+/** Plain words for what the battery is doing, and why.
+ *
+ * The question this answers is not "how many watts" -- the number is right
+ * there -- but whether solar is *filling* the battery or merely cancelling the
+ * load. Those look identical on a wattage readout and completely different in
+ * what they mean for the evening.
+ */
+function batteryState(s, flow) {
+  const solar = s.solar_input_watts ?? 0;
+  const grid = s.ac_input_watts ?? 0;
+  if (flow == null) return { key: "idle", text: "–" };
+  if (flow > FLOW_DEADBAND_W) {
+    if (solar > 0 && grid <= 0) return { key: "charging", text: "Solar charging" };
+    if (solar > 0) return { key: "charging", text: "Charging · solar + grid" };
+    return { key: "charging", text: "Charging from grid" };
+  }
+  if (flow < -FLOW_DEADBAND_W) {
+    if (solar > 0) {
+      // The interesting middle: PV is carrying part of the load, the pack the
+      // rest. Not charging, but not unassisted discharge either.
+      return { key: "draining", text: "Solar offsetting · battery covering the rest" };
+    }
+    if (grid > 0) return { key: "draining", text: "Draining · grid not keeping up" };
+    return { key: "draining", text: "Running on battery" };
+  }
+  if (solar > 0) return { key: "level", text: "Solar covering the load" };
+  return { key: "level", text: "Holding steady" };
+}
+
+/** Signed fraction of full scale, compressed so small flows stay visible.
+ *
+ * Linear against a 2400 W rating would render a 30 W trickle as one pixel and
+ * a 200 W surplus as eight, which is the range that matters most here. A
+ * square-root curve keeps the small end readable while a full-rate charge
+ * still reaches the end; the exact number is printed alongside, so the bar
+ * only has to carry direction and rough size.
+ */
+function meterFraction(flow, rated) {
+  const scale = Math.max(100, rated || 1000);
+  const unit = Math.min(1, Math.abs(flow) / scale);
+  return Math.sign(flow) * Math.sqrt(unit);
+}
+
+/** Which way the battery is going, and how long it has -- with a source.
+ *
+ * Direction cannot come from ups.status: OL means the mains are present, not
+ * that anything is charging. A station covering its load from solar reports OL
+ * while the battery falls, and reading the charge estimate there gave a dash
+ * next to a device that was plainly telling us six hours of discharge.
+ *
+ * The device's own estimate wins when it has one -- it knows its chemistry and
+ * temperature -- and our SoC-and-load figure, the one NUT publishes, stands in
+ * when it does not.
+ */
+function timeLeft(s) {
+  const flow = batteryFlow(s)?.watts ?? 0;
+  const charging = flow > 0;
+  const device = charging ? s.remain_charge_minutes : s.remain_discharge_minutes;
+  const other = charging ? s.remain_discharge_minutes : s.remain_charge_minutes;
+
+  if (device != null) return { charging, text: fmtMinutes(device), source: "device" };
+  // The device gave an estimate for the other direction only: honour that
+  // rather than the flow, since a real number beats an inferred direction.
+  if (other != null) {
+    return { charging: !charging, text: fmtMinutes(other), source: "device" };
+  }
+  const ours = fmtRuntime(s.runtime_seconds);
+  if (charging || ours === "idle") return { charging, text: "–", source: null };
+  return { charging: false, text: ours, source: "estimate" };
+}
+
+/** The charge/discharge meter: direction, magnitude and what it means. */
+function renderBatteryMeter(s) {
+  const fill = el("#netFill");
+  if (!fill) return;
+  const reading = batteryFlow(s);
+  const flow = reading?.watts ?? null;
+  const state = batteryState(s, flow);
+
+  el("#battState").textContent = state.text;
+  const value = el("#netFlow");
+  value.textContent = flow == null
+    ? "–" : `${flow > 0 ? "+" : flow < 0 ? "−" : "±"}${Math.abs(Math.round(flow))} W`;
+  value.title = reading?.measured
+    ? "Measured at the battery by its own BMS. Positive means charging."
+    : "Inferred from inputs minus outputs, so short by the conversion losses.";
+
+  const frac = flow == null ? 0 : meterFraction(flow, s.rated_watts);
+  // The bar grows from the centre, so a negative flow moves its left edge out
+  // rather than its right.
+  fill.style.left = `${frac >= 0 ? 50 : 50 + frac * 50}%`;
+  fill.style.width = `${Math.abs(frac) * 50}%`;
+  fill.classList.toggle("charging", state.key === "charging");
+  fill.classList.toggle("draining", state.key === "draining");
+}
+
+function renderFlow(s) {
+  if (!el("#flow")) return;
+  flowNode("#nAcIn", "#flowAcIn", "#wAcIn", s.ac_input_watts);
+  flowNode("#nSolar", "#flowSolar", "#wSolar", s.solar_input_watts,
+    { absent: s.solar_input_watts == null });
+  flowNode("#nAcOut", "#flowAcOut", "#wAcOut", s.ac_output_watts);
+  flowNode("#nDc", "#flowDc", "#wDc", s.dc_output_watts);
+  flowNode("#nUsb", "#flowUsb", "#wUsb",
+    (s.usb_output_watts ?? 0) + (s.usbc_output_watts ?? 0));
+
+  const soc = s.soc_percent;
+  el("#flowSoc").textContent = soc == null ? "–" : `${Math.round(soc)}%`;
+  const fill = el("#flowFill");
+  fill.setAttribute("d", orbSurface(soc));
+  fill.classList.toggle("crit", soc != null && soc < 15);
+  fill.classList.toggle("warn", soc != null && soc >= 15 && soc < 30);
+
+  const left = timeLeft(s);
+  el("#flowRemain").textContent =
+    left.text === "–" ? "" : `${left.charging ? "full in" : "left"} ${left.text}`;
+}
+
+/** Mark the auto-shutdown trigger level, so headroom before a cut is visible. */
+function renderReserve(a) {
+  const line = el("#flowReserve");
+  if (!line) return;
+  const pct = a?.enabled ? a.trigger_soc_percent : null;
+  if (pct == null) { line.setAttribute("hidden", ""); return; }
+  line.removeAttribute("hidden");
+  const y = ORB.bottom - (Math.max(0, Math.min(100, pct)) / 100) * (ORB.bottom - ORB.top);
+  line.setAttribute("y1", y);
+  line.setAttribute("y2", y);
+}
+
 function renderPorts(s) {
-  // Every port has a decoded flow_info flag, so these are the device's own
-  // states, not inferences from power draw.
+  // Where a port has a decoded flow flag these are the device's own states,
+  // never inferences from power draw.
   setPort("stAc", ...portState(s.ac_output_on, s.ac_output_watts,
-    "Awaiting the AC-output flag from the device."));
+    "The device has not reported an AC-output state."));
 
   const usbW = (s.usb_output_watts ?? 0) + (s.usbc_output_watts ?? 0);
   setPort("stUsb", ...portState(s.usb_output_on, usbW,
-    "Awaiting the USB flow flag from the device."));
+    "The device has not reported a USB switch state. The On/Off buttons still work."));
 
   setPort("stDc", ...portState(s.dc_output_on, s.dc_output_watts,
-    "Awaiting the 12V DC flow flag from the device."));
+    "The device has not reported a 12V DC state."));
 
   el("#eveCtl").hidden = s.eve_enabled !== true;
   if (s.eve_enabled === true) {
@@ -66,40 +263,32 @@ function renderPorts(s) {
 
 function renderState(s) {
   if (!s) return;
+  if (s.device_model) {
+    const heading = el("#deviceModel");
+    if (heading && heading.textContent !== s.device_model) {
+      heading.textContent = s.device_model;
+      document.title = `${s.device_model} · Bridge`;
+    }
+  }
+  // Only what the diagram cannot state itself: every port's watts are on it
+  // already, so repeating them here was four tiles saying nothing new.
   const num = (id, value) => { el(id).textContent = value; };
   num("#soc", s.soc_percent ?? "–");
-  el("#socFill").style.width = `${s.soc_percent ?? 0}%`;
-  num("#acIn", Math.round(s.ac_input_watts ?? 0));
-  num("#acOut", Math.round(s.ac_output_watts ?? 0));
-  num("#usb", Math.round((s.usb_output_watts ?? 0) + (s.usbc_output_watts ?? 0)));
-  num("#runtime", fmtRuntime(s.runtime_seconds));
-  const charging = (s.status || "").startsWith("OL");
-  num("#remain", charging
-    ? `chg ${fmtMinutes(s.remain_charge_minutes)}`
-    : `dsg ${fmtMinutes(s.remain_discharge_minutes)}`);
+  num("#acInV", s.ac_input_voltage == null
+    ? "–" : `${Math.round(s.ac_input_voltage)} V`);
+  // Time-remaining lives on the battery itself; repeating it here would make
+  // this strip a second copy of the diagram again. Net flow is the thing the
+  // diagram implies but never states: which way the battery is going, and how
+  // hard. The station makes up whatever the inputs do not cover.
+  renderBatteryMeter(s);
+  renderFlow(s);
   renderPorts(s);
-  renderWeather(s.weather);
   applyControlLock();
-}
-
-function renderWeather(w) {
-  el("#wxCard").hidden = !w;
-  if (!w) return;
-  const storm = w.profile === "storm";
-  const forced = w.mode !== "auto" ? " (forcé)" : "";
-  el("#wxLed").className = "led " + (storm ? "warn" : "on");
-  el("#wxState").textContent =
-    `${storm ? "Alerte" : "Normal"}${forced} · charge max ${w.target_max_charge_percent} %`;
-  const parts = [];
-  if (w.reasons && w.reasons.length) parts.push(w.reasons.join(" · "));
-  if (!w.applied) parts.push(w.apply_error ? `non appliqué : ${w.apply_error}` : "envoi en attente");
-  const errors = Object.keys(w.errors || {});
-  if (errors.length) parts.push(`source injoignable : ${errors.join(", ")}`);
-  el("#wxDetail").textContent = parts.join(" — ");
 }
 
 function renderAuto(a) {
   if (!a) return;
+  renderReserve(a);
   let kind, text;
   if (!a.enabled) { kind = "off"; text = "Disabled"; }
   // Checked before `triggered`: the state machine latches that before any I/O,
@@ -150,11 +339,11 @@ export function applyControlLock() {
 }
 
 async function control(output, enabled) {
-  // Guard: turning USB off can kill a Pi powered from the DELTA 3's USB port.
+  // Guard: turning USB off can kill a Pi powered from the station's USB port.
   if (output === "usb" && !enabled) {
     const ok = confirm(
       "Turn the USB output OFF?\n\n" +
-      "If this bridge (e.g. a Raspberry Pi) is powered from the DELTA 3's USB " +
+      "If this bridge (e.g. a Raspberry Pi) is powered from the station's USB " +
       "port, this cuts its OWN power — the dashboard and the bridge will go " +
       "down.\n\nContinue only if you are sure nothing critical runs off USB.");
     if (!ok) return;
@@ -184,6 +373,7 @@ const SERIES = [
   { key: "soc_percent", label: "SoC", unit: "%", color: "--c-soc", axis: "pct" },
   { key: "ac_output_watts", label: "AC out", unit: "W", color: "--c-acout", axis: "w" },
   { key: "ac_input_watts", label: "AC in", unit: "W", color: "--c-acin", axis: "w" },
+  { key: "solar_input_watts", label: "Solar", unit: "W", color: "--c-solar", axis: "w" },
   { key: "usb_output_watts", label: "USB", unit: "W", color: "--c-usb", axis: "w" },
   { key: "input_watts", label: "Input", unit: "W", color: "--c-in", axis: "w" },
   { key: "output_watts", label: "Output", unit: "W", color: "--c-out", axis: "w" },
@@ -334,6 +524,68 @@ export const history = {
 // Energy
 // ---------------------------------------------------------------------- //
 
+/**
+ * The two labels for one split, so they always describe the same thing.
+ *
+ * Rounding each share on its own prints "51%" beside "50%" often enough to
+ * notice, so one is rounded and the other is its complement. A contribution
+ * too small to round to a whole percent is still a contribution: it reads
+ * "<1%", never a flat "0%" that says it never happened.
+ */
+function shareLabels(solar) {
+  const pct = Math.round(solar * 100);
+  if (solar > 0 && pct === 0) return ["<1%", ">99%"];
+  if (solar < 1 && pct === 100) return [">99%", "<1%"];
+  return [`${pct}%`, `${100 - pct}%`];
+}
+
+/**
+ * The solar/grid split of everything that came in, as one stacked bar.
+ *
+ * Segment widths carry the ratio; the figures beside them carry it again in
+ * words, so nothing here depends on telling two colours apart -- and the
+ * numbers are all present as text for a screen reader without a table.
+ */
+function renderMix(d) {
+  const solar = d.solar_share;
+  const grid = d.grid_share;
+  const known = solar != null && grid != null;
+  const [solarLabel, gridLabel] = known ? shareLabels(solar) : ["–", "–"];
+
+  const bar = el("#mixBar");
+  const solarSeg = el("#mixSolar");
+  const gridSeg = el("#mixGrid");
+
+  // Widths come from the raw shares, not the rounded label: an hour of weak
+  // winter sun rounds to 0% but is not nothing, and a bar that drops it while
+  // the label beside it says "<1%" contradicts itself. min-width in the CSS
+  // keeps that sliver visible. Only a true zero is hidden -- a zero-width flex
+  // child still shows the 2px gap, which reads as a colour that contributed.
+  solarSeg.hidden = !known || solar <= 0;
+  gridSeg.hidden = !known || grid <= 0;
+  solarSeg.style.flexGrow = known ? solar * 100 : 0;
+  gridSeg.style.flexGrow = known ? grid * 100 : 0;
+  bar.classList.toggle("unknown", !known);
+
+  el("#mixSolarPct").textContent = solarLabel;
+  el("#mixGridPct").textContent = gridLabel;
+  el("#mixSolarKwh").textContent = `${(d.solar_kwh ?? 0).toFixed(2)} kWh`;
+  el("#mixGridKwh").textContent = `${(d.grid_kwh ?? 0).toFixed(2)} kWh`;
+
+  bar.setAttribute("aria-label", known
+    ? `Energy in: ${solarLabel} solar, ${gridLabel} grid, ` +
+      `${(d.input_kwh ?? 0).toFixed(2)} kWh total.`
+    : "Energy mix unavailable.");
+
+  el("#mixNote").textContent = !known && d.solar_reported === false
+    ? "This model does not report solar input, so the split is unknown — a " +
+      "station with no PV sensor is not the same as one harvesting nothing."
+    : !known
+      ? "Nothing came in over this window."
+      : `${(d.input_kwh ?? 0).toFixed(2)} kWh in. What came in, not what ` +
+        `powered the load — the battery sits in between.`;
+}
+
 export const energy = {
   needs: ["state"],
 
@@ -367,9 +619,24 @@ export const energy = {
       el("#eProj").innerHTML = d.pricing_enabled
         ? `${fmtMoney(d.cost_per_day, cur)}/day · <b>${fmtMoney(d.cost_per_month, cur)}/mo</b>`
         : "—";
+      el("#eSolarKwh").textContent = (d.solar_kwh ?? 0).toFixed(2);
+      renderMix(d);
+      el("#eLoadCost").textContent =
+        d.pricing_enabled ? fmtMoney(d.load_cost, cur) : "—";
+      el("#eSolarSaving").textContent =
+        d.pricing_enabled ? fmtMoney(d.solar_savings, cur) : "—";
+      // A negative net saving is real and worth showing rather than clamping:
+      // it means the window bought more than it delivered, which is what
+      // charging the battery from the grid looks like.
+      const net = d.net_saving ?? 0;
+      el("#eNetSaving").textContent = d.pricing_enabled
+        ? (net < 0 ? `−${fmtMoney(-net, cur)}` : fmtMoney(net, cur)) : "—";
+
       el("#energyNote").textContent = d.pricing_enabled
         ? `Grid draw priced by HC window ${d.hc_window}. ` +
-          `Load delivered: ${(d.load_kwh ?? 0).toFixed(2)} kWh.`
+          `Load delivered: ${(d.load_kwh ?? 0).toFixed(2)} kWh. ` +
+          `Over a window shorter than a full charge cycle these figures are ` +
+          `skewed by the battery's own level moving; they settle over days.`
         : `Enable pricing in Settings to see cost. ` +
           `Load delivered: ${(d.load_kwh ?? 0).toFixed(2)} kWh.`;
     } catch (err) {

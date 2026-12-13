@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 
 from ecoflow_nut.config import SqliteConfig
 from ecoflow_nut.db_sqlite import SqliteTelemetryStore
-from ecoflow_nut.delta3 import DeviceState
+from ecoflow_nut.state import DeviceState
 
 
 def _state(soc: float, ac_out: float) -> DeviceState:
@@ -202,6 +203,47 @@ async def test_energy_series_window(tmp_path: Path) -> None:
         await store.close()
 
 
+async def test_a_store_with_no_solar_column_data_reports_no_solar(
+    tmp_path: Path,
+) -> None:
+    """End to end for the solar/grid split's unknown case.
+
+    These rows carry AC input and nothing else, as a model that does not report
+    PV would write them. avg() over the all-NULL column must arrive at the
+    pricing code as None -- coerce it to 0.0 anywhere on the way and the UI
+    claims "100% grid" for a station that simply cannot see its own panels.
+    """
+    from ecoflow_nut.config import PricingConfig
+    from ecoflow_nut.pricing import compute_energy
+
+    store = await _store(tmp_path)
+    try:
+        base = 1_700_000_000
+        store._conn.executemany(  # type: ignore[union-attr]
+            "INSERT INTO ecoflow_samples (ts, device, ac_input_watts) "
+            "VALUES (?, 'ecoflow', ?)",
+            [
+                (
+                    datetime.fromtimestamp(base + i * 60, tz=UTC).strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    ),
+                    500.0,
+                )
+                for i in range(5)
+            ],
+        )
+        store._conn.commit()  # type: ignore[union-attr]
+        rows = await store.energy_series("ecoflow", 0, 60, since=base, until=base + 300)
+
+        assert all(r["solar_w"] is None for r in rows), "NULL must survive the query"
+        money = compute_energy(rows, 60, PricingConfig(enabled=True))
+        assert money["grid_kwh"] > 0, "the grid draw is real and still counted"
+        assert money["solar_reported"] is False
+        assert money["solar_share"] is None
+    finally:
+        await store.close()
+
+
 async def test_history_filters_by_device(tmp_path: Path) -> None:
     store = await _store(tmp_path)
     try:
@@ -294,3 +336,154 @@ async def test_noop_before_connect() -> None:
 def test_unsafe_table_rejected(bad: str) -> None:
     with pytest.raises(ValueError):
         SqliteTelemetryStore(SqliteConfig(table=bad))
+
+
+def test_missing_columns_are_added_to_an_existing_database(tmp_path):
+    """CREATE TABLE IF NOT EXISTS leaves an old table alone.
+
+    Without a migration, a database created before a metric existed would fail
+    every insert from then on.
+    """
+    import sqlite3
+
+    path = tmp_path / "telemetry.db"
+    # A table as an older version would have created it: no solar column.
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE ecoflow_samples ("
+        "ts TEXT NOT NULL DEFAULT (datetime('now')), device TEXT NOT NULL, "
+        "soc_percent REAL)"
+    )
+    conn.commit()
+    conn.close()
+
+    store = SqliteTelemetryStore(SqliteConfig(enabled=True, path=str(path)))
+    asyncio.run(store.connect())
+    try:
+        columns = {
+            row[1]
+            for row in store._conn.execute("PRAGMA table_info(ecoflow_samples)")  # type: ignore[union-attr]
+        }
+        assert "solar_input_watts" in columns
+        # Every other later-added metric must be back too, not just the newest.
+        assert {"ac_input_watts", "status", "error_code"} <= columns
+    finally:
+        asyncio.run(store.close())
+
+
+async def test_solar_is_never_billed_as_grid_energy(tmp_path: Path) -> None:
+    """Cost is metered on AC input alone, because the sun does not invoice.
+
+    ``input_watts`` is the device's *total* intake -- mains plus PV plus the car
+    port -- so costing against it would charge for every free watt harvested.
+    Nothing pinned that choice before: it was correct only by construction, and
+    a refactor reaching for the more obvious-sounding "input" column would have
+    silently inflated every figure on the Energy page.
+    """
+    from ecoflow_nut.config import PricingConfig
+    from ecoflow_nut.pricing import compute_energy
+
+    store = await _store(tmp_path)
+    try:
+        # A sunny hour: 900 W of PV, nothing at all drawn from the wall.
+        solar = DeviceState(
+            soc_percent=80.0,
+            ac_input_watts=0.0,
+            solar_input_watts=900.0,
+            input_watts=900.0,  # total intake, as the PD heartbeat reports it
+            ac_output_watts=200.0,
+            output_watts=200.0,
+        )
+        base = time.time() - 3600
+        for i in range(6):
+            await store.record("ecoflow", solar, "OL", 3600)
+            store._conn.execute(  # type: ignore[union-attr]
+                "UPDATE ecoflow_samples SET ts = datetime(?, 'unixepoch') "
+                "WHERE rowid = (SELECT max(rowid) FROM ecoflow_samples)",
+                (base + i * 600,),
+            )
+        store._conn.commit()  # type: ignore[union-attr]
+
+        series = await store.energy_series("ecoflow", minutes=120, bucket_width=600)
+        assert series, "the samples are there"
+        assert all(
+            (row["in_w"] or 0.0) == 0.0 for row in series
+        ), "the grid series must see none of the solar"
+
+        money = compute_energy(series, 600, PricingConfig(enabled=True, price_hp=0.25))
+        assert money["grid_kwh"] == 0.0
+        assert money["total_cost"] == 0.0
+        assert money["peak_grid_watts"] == 0.0
+    finally:
+        await store.close()
+
+
+async def test_mains_draw_is_still_billed(tmp_path: Path) -> None:
+    """The other half: AC input must actually reach the bill."""
+    from ecoflow_nut.config import PricingConfig
+    from ecoflow_nut.pricing import compute_energy
+
+    store = await _store(tmp_path)
+    try:
+        grid = DeviceState(
+            soc_percent=50.0,
+            ac_input_watts=600.0,
+            solar_input_watts=0.0,
+            input_watts=600.0,
+            ac_output_watts=100.0,
+        )
+        base = time.time() - 3600
+        for i in range(6):
+            await store.record("ecoflow", grid, "OL", 3600)
+            store._conn.execute(  # type: ignore[union-attr]
+                "UPDATE ecoflow_samples SET ts = datetime(?, 'unixepoch') "
+                "WHERE rowid = (SELECT max(rowid) FROM ecoflow_samples)",
+                (base + i * 600,),
+            )
+        store._conn.commit()  # type: ignore[union-attr]
+
+        series = await store.energy_series("ecoflow", minutes=120, bucket_width=600)
+        money = compute_energy(series, 600, PricingConfig(enabled=True, price_hp=0.25))
+        assert money["grid_kwh"] == pytest.approx(0.6, abs=0.01), "600 W for an hour"
+        assert money["total_cost"] > 0
+    finally:
+        await store.close()
+
+
+async def test_solar_reaches_the_savings_figure(tmp_path: Path) -> None:
+    """Harvest has to survive the round trip through the store to be worth anything.
+
+    The costing query gained a solar column; without this, a future edit could
+    drop it and the Energy page would quietly report zero saved forever, which
+    reads as "solar is not helping" rather than as a bug.
+    """
+    from ecoflow_nut.config import PricingConfig
+    from ecoflow_nut.pricing import compute_energy
+
+    store = await _store(tmp_path)
+    try:
+        state = DeviceState(
+            soc_percent=70.0,
+            ac_input_watts=0.0,
+            solar_input_watts=500.0,
+            ac_output_watts=500.0,
+        )
+        base = time.time() - 3600
+        for i in range(6):
+            await store.record("ecoflow", state, "OL", 3600)
+            store._conn.execute(  # type: ignore[union-attr]
+                "UPDATE ecoflow_samples SET ts = datetime(?, 'unixepoch') "
+                "WHERE rowid = (SELECT max(rowid) FROM ecoflow_samples)",
+                (base + i * 600,),
+            )
+        store._conn.commit()  # type: ignore[union-attr]
+
+        series = await store.energy_series("ecoflow", minutes=120, bucket_width=600)
+        assert all(row["solar_w"] == pytest.approx(500.0) for row in series)
+
+        money = compute_energy(series, 600, PricingConfig(enabled=True, price_hp=0.20))
+        assert money["total_cost"] == 0.0, "nothing was bought"
+        assert money["solar_savings"] > 0, "but the sun did the work"
+        assert money["net_saving"] == pytest.approx(money["load_cost"])
+    finally:
+        await store.close()
