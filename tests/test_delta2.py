@@ -555,8 +555,13 @@ def test_pack_power_comes_from_the_bms_volts_and_amps():
     """
     payload = rawstruct.pack(
         delta2.BMS_HEARTBEAT,
-        {"vol": 52807, "amp": 978, "remain_cap": 36301, "full_cap": 39280,
-         "f32_show_soc": 92.5},
+        {
+            "vol": 52807,
+            "amp": 978,
+            "remain_cap": 36301,
+            "full_cap": 39280,
+            "f32_show_soc": 92.5,
+        },
     )
     state = DeviceState()
     assert delta2.DELTA2_MAX.handle_packet(state, _frame(0x03, 0x32, payload))

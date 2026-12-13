@@ -495,7 +495,7 @@ async def _next_event(resp, timeout: float = 5.0) -> dict:
         if not line:
             raise AssertionError("stream closed")
         if line.startswith(b"data: "):
-            return json.loads(line[len(b"data: "):])
+            return json.loads(line[len(b"data: ") :])
 
 
 async def test_events_stream_opens_with_the_current_state(harness: _Harness) -> None:
@@ -580,7 +580,7 @@ async def test_events_stream_honours_read_auth(harness: _Harness) -> None:
 
 
 def test_state_says_what_the_link_is_doing(tmp_path):
-    """"awaiting device" alone cannot distinguish a reconnect from a dead device.
+    """ "awaiting device" alone cannot distinguish a reconnect from a dead device.
 
     A four-second reconnect and a station that is genuinely gone rendered
     identically, which is precisely what makes a healthy link look flaky.
@@ -603,9 +603,9 @@ def test_state_says_what_the_link_is_doing(tmp_path):
     daemon._link_error = "device DC:06:75:A8:3E:29 not found during scan"
     payload = daemon._web_state()
     assert payload["link_state"] == "error"
-    assert "not found during scan" in payload["link_error"], (
-        "the reason has to reach the dashboard, not just the journal"
-    )
+    assert (
+        "not found during scan" in payload["link_error"]
+    ), "the reason has to reach the dashboard, not just the journal"
 
 
 def test_every_link_state_the_daemon_sets_has_a_label():
