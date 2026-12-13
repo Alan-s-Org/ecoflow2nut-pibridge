@@ -115,12 +115,14 @@ class WebServer:
         history_enabled: bool = False,
         eve_control: EveControlFn | None = None,
         switchbot_press: SwitchBotFn | None = None,
+        solar_forecast: Callable[[], dict[str, Any] | None] | None = None,
     ) -> None:
         self._config = config
         self._state_provider = state_provider
         self._control = control
         self._eve_control = eve_control
         self._switchbot_press = switchbot_press
+        self._solar_forecast = solar_forecast
         self._history = history
         self._autoshutdown_status = autoshutdown_status
         self._get_settings = get_settings
@@ -152,6 +154,7 @@ class WebServer:
                 web.get("/api/history", self._handle_history),
                 web.get("/api/energy", self._handle_energy),
                 web.get("/api/autoshutdown", self._handle_autoshutdown_get),
+                web.get("/api/solar_forecast", self._handle_solar_forecast),
                 web.get("/api/auth/check", self._handle_auth_check),
                 web.get("/api/settings", self._handle_settings_get),
                 web.post("/api/settings", self._handle_settings_set),
@@ -357,6 +360,24 @@ class WebServer:
         self._require_read_auth(request)
         return web.json_response(self._autoshutdown_status())
 
+    async def _handle_solar_forecast(self, request: web.Request) -> web.Response:
+        """The cached solar forecast. Never fetches: the weather loop does.
+
+        404 when the weather sources are off; ``{"updated": null}`` until the
+        first successful poll.
+        """
+        from aiohttp import web
+
+        self._require_read_auth(request)
+        if self._solar_forecast is None:
+            raise web.HTTPNotFound(reason="weather is not enabled")
+        forecast = self._solar_forecast()
+        if forecast is None:
+            return web.json_response(
+                {"updated": None, "source": "open-meteo", "hours": [], "days": []}
+            )
+        return web.json_response(forecast)
+
     async def _handle_auth_check(self, request: web.Request) -> web.Response:
         """Validate a token without performing an action.
 
@@ -386,6 +407,8 @@ class WebServer:
             result = await self._update_settings(updates)
         except ValueError as exc:
             raise web.HTTPBadRequest(reason=str(exc)) from exc
+        except RuntimeError as exc:  # a device setting while the unit is offline
+            raise web.HTTPConflict(reason=str(exc)) from exc
         return web.json_response(result)
 
     async def _handle_control(self, request: web.Request) -> web.Response:

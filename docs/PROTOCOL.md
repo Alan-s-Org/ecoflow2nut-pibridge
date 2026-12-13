@@ -135,6 +135,23 @@ for the X-Boost / output voltage / frequency settings that opcode also carries.
 > silently ignored, so this is the first thing to check if AC control does
 > nothing.
 
+### Settings (`Delta2Driver.settings`) — from ha-ef-ble, hardware-untested here
+
+V2 control frames, `cmd_set 0x20`. Read back from the heartbeats.
+
+| Setting | src → dst, cmd_id | Payload | Read back |
+|---|---|---|---|
+| `max_charge_percent` | 0x21 → 0x03, 0x31 | `[percent]` | EMS `max_charge_soc` |
+| `min_discharge_percent` | 0x21 → 0x03, 0x33 | `[percent]` | EMS `min_dsg_soc` |
+| `ac_charge_watts` (DELTA 2 Max / E2000) | **0x20** → 0x04, 0x45 | `FF FF <W u16 LE> FF` | INV `cfg_slow_chg_watts` |
+| `ac_charging` (DELTA 2 Max / E2000) | 0x20 → 0x04, 0x45 | `FF FF FF FF <pause>` | INV `cfg_pause_flag` (0 = charging) |
+| `ac_charge_watts` (DELTA 2) | 0x21 → 0x05, 0x45 | `<W u16 LE> FF` | MPPT `cfg_chg_watts` |
+| `ac_charging` (DELTA 2) | 0x21 → 0x05, 0x45 | `FF FF <pause>` | MPPT `chg_pause_flag` |
+| `energy_backup[_percent]` | 0x21 → 0x02, 0x5E | `[en, soc, 0, 0]` | PD `watthis_config`, `bp_power_soc` |
+
+The standby timers (INV `standby_mins`, MPPT `car_standby_mins`, ...) are
+readable but no write opcode is known, so they are not offered.
+
 ### AC-present detection
 
 The DELTA 2 generation reports **measured mains voltage** (`inv.ac_in_vol`, in
@@ -190,6 +207,14 @@ The packet build/parse round-trips in tests, but the device's acceptance of
 these has **not** been confirmed on a real DELTA 3.
 
 ---
+
+### Settings (`delta3.SETTINGS`) — field numbers from `pd335_sys.proto`
+
+Read from the serialized `pd335_sys_pb2.py` descriptor in ha-ef-ble. Write is a
+`ConfigWrite` field; the value comes back in `DisplayPropertyUpload`
+(`delta3._CFG`). `ac_charge_watts` also sends `cfg_ac_in_chg_mode` (125) = 0
+(custom power); `energy_backup*` is the nested `cfg_energy_backup` (43). The
+frames in `tests/data` decode to plausible values (limit 90 %, reserve 10 %).
 
 ## When a device disconnects during authentication
 

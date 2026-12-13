@@ -338,3 +338,111 @@ async def test_query_cache_shares_a_result_until_it_expires(monkeypatch) -> None
     await cache.get(("b",), 10, compute)
     await cache.get(("c",), 10, compute)  # evicts the oldest, stays bounded
     assert len(cache._entries) <= 2
+
+
+# --- device settings + storm mode ------------------------------------------ #
+class _FakeClient:
+    is_connected = True
+
+    def __init__(self) -> None:
+        self.sent: list = []
+
+    async def send_command_packet(self, packet) -> None:
+        self.sent.append(packet)
+
+
+def _e2000(tmp_path: Path) -> Daemon:
+    return Daemon(
+        Config(
+            ecoflow=EcoflowConfig(mac="AA:BB:CC:DD:EE:FF", serial="E201", model="e2000"),
+            nut=NutConfig(dev_file_path=str(tmp_path / "ecoflow.dev")),
+            settings_file=str(tmp_path / "settings.json"),
+        )
+    )
+
+
+def _sent(client: _FakeClient) -> list[tuple[int, bytes]]:
+    return [(p.cmd_id, p.payload) for p in client.sent]
+
+
+async def test_device_settings_go_to_the_unit_not_the_settings_file(
+    tmp_path: Path,
+) -> None:
+    daemon = _e2000(tmp_path)
+    client = _FakeClient()
+    daemon._active_client = client
+    result = await daemon._update_settings({"device.max_charge_percent": 95})
+    assert _sent(client) == [(0x31, bytes([95]))]
+    assert result["values"]["device.max_charge_percent"] == 95
+    assert "device.max_charge_percent" in result["changed"]
+    assert not (tmp_path / "settings.json").exists()
+
+
+async def test_settings_form_lists_the_connected_models_settings(
+    tmp_path: Path,
+) -> None:
+    keys = {f["key"] for f in _e2000(tmp_path)._get_settings()["fields"]}
+    assert "device.ac_charging" in keys  # DELTA 2 generation only
+    assert "device.beep" not in keys  # DELTA 3 only
+    keys = {f["key"] for f in _daemon(tmp_path)._get_settings()["fields"]}
+    assert "device.beep" in keys
+
+
+async def test_bad_device_setting_sends_nothing(tmp_path: Path) -> None:
+    daemon = _e2000(tmp_path)
+    client = _FakeClient()
+    daemon._active_client = client
+    with pytest.raises(ValueError, match="device.max_charge_percent"):
+        await daemon._update_settings(
+            {"device.ac_charging": True, "device.max_charge_percent": 10}
+        )
+    assert client.sent == []
+
+
+async def test_device_setting_while_offline_raises(tmp_path: Path) -> None:
+    daemon = _e2000(tmp_path)
+    with pytest.raises(RuntimeError):
+        await daemon._update_settings({"device.ac_charging": False})
+
+
+async def test_set_over_the_control_socket(tmp_path: Path) -> None:
+    daemon = _e2000(tmp_path)
+    client = _FakeClient()
+    daemon._active_client = client
+    assert await daemon._exec_control("set ac_charge_watts 1500") == (
+        "ok: ac_charge_watts = 1500"
+    )
+    assert _sent(client) == [(0x45, b"\xff\xff\xdc\x05\xff")]
+
+
+async def test_storm_profile_is_sent_once_then_back_to_normal(tmp_path: Path) -> None:
+    from ecoflow_nut.weather import SourceResult
+
+    daemon = _e2000(tmp_path)
+    cfg = daemon._config.weather
+    cfg.enabled = True
+    cfg.storm_ac_charge_watts = 1800
+    client = _FakeClient()
+    daemon._active_client = client
+
+    await daemon._apply_weather_profile()  # normal profile: 80 %
+    assert _sent(client) == [(0x31, bytes([80]))]
+    await daemon._apply_weather_profile()  # unchanged: nothing resent
+    assert len(client.sent) == 1
+
+    daemon._weather.observe([SourceResult("nhc", True, ["cyclone"])], now=0)
+    await daemon._apply_weather_profile()
+    assert _sent(client)[1:] == [(0x31, bytes([100])), (0x45, b"\xff\xff\x08\x07\xff")]
+
+    cfg.mode = "normal"
+    await daemon._apply_weather_profile()
+    assert _sent(client)[-1] == (0x31, bytes([80]))
+    assert daemon._weather_status()["applied"] is True
+
+
+async def test_storm_profile_waits_for_a_connection(tmp_path: Path) -> None:
+    daemon = _e2000(tmp_path)
+    daemon._config.weather.enabled = True
+    await daemon._apply_weather_profile()
+    assert daemon._weather_status()["applied"] is False
+    assert "not connected" in daemon._weather_status()["apply_error"]

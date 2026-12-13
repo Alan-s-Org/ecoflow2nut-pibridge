@@ -142,3 +142,22 @@ switchbot:
   mac: ""                       # BLE MAC of the Bot (from 'switchbot scan')
   adapter: "hci0"               # on-demand connect; brief blip on a shared radio
   connect_timeout_seconds: 20
+
+# Storm mode + solar forecast. When severe weather is forecast (NHC tropical
+# system within nhc_radius_km, or an Open-Meteo thunderstorm / gusts >=
+# gust_threshold_kmh in the next forecast_hours), the E2000's charge limit goes
+# to 100 %; after clear_after_hours with every source quiet, it returns to
+# normal_max_charge_percent to leave room for solar. An unreachable source never
+# changes the mode. Test with 'ecoflow-nut weather'. See config.example.yaml for
+# every key; most are editable from the web UI.
+weather:
+  enabled: false
+  latitude: 17.90               # Saint-Barthélemy
+  longitude: -62.83
+  mode: auto                    # auto | storm | normal
+  normal_max_charge_percent: 80
+  storm_max_charge_percent: 100
+  storm_ac_charge_watts: null   # e.g. 1800 to refill fast before the storm
+  solar_kwp: null               # your panels' peak power (kWp) for the PV estimate
+  solar_tilt: 15
+  solar_azimuth: 0              # 0 = south, -90 = east, 90 = west

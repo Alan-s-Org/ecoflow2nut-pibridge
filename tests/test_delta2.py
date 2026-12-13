@@ -597,3 +597,84 @@ def test_battery_watts_stays_unset_when_the_pack_does_not_report_it():
     cut = rawstruct.pack(delta2.BMS_HEARTBEAT, {"soc": 55})[: rawstruct.size_of(short)]
     delta2.DELTA2_MAX.handle_packet(state, _frame(0x03, 0x32, cut))
     assert state.battery_watts is None
+
+
+# --- settings (charge limits, AC charging, energy backup) ------------------- #
+MAX = delta2.DELTA2_MAX
+
+
+def _packet_bytes(packet: Packet) -> tuple:
+    return (packet.src, packet.dst, packet.cmd_set, packet.cmd_id, packet.payload)
+
+
+def test_e2000_charge_limit_commands():
+    state = DeviceState()
+    assert _packet_bytes(MAX.setting_packet("max_charge_percent", 100, state)) == (
+        0x21,
+        0x03,
+        0x20,
+        0x31,
+        bytes([100]),
+    )
+    assert _packet_bytes(MAX.setting_packet("min_discharge_percent", 10, state)) == (
+        0x21,
+        0x03,
+        0x20,
+        0x33,
+        bytes([10]),
+    )
+
+
+def test_discharge_limit_cannot_exceed_the_reported_charge_limit():
+    state = DeviceState(settings={"max_charge_percent": 20})
+    with pytest.raises(ValueError, match="charge limit"):
+        delta2.DELTA2.setting_packet("min_discharge_percent", 25, state)
+
+
+def test_e2000_ac_charge_watts_uses_the_inverter_layout():
+    p = MAX.setting_packet("ac_charge_watts", 1200, DeviceState())
+    assert _packet_bytes(p) == (0x20, 0x04, 0x20, 0x45, b"\xff\xff\xb0\x04\xff")
+    p = MAX.setting_packet("ac_charging", False, DeviceState())
+    assert p.payload == b"\xff\xff\xff\xff\x01"
+
+
+def test_delta2_ac_charge_watts_uses_the_mppt_layout():
+    p = delta2.DELTA2.setting_packet("ac_charge_watts", 500, DeviceState())
+    assert _packet_bytes(p) == (0x21, 0x05, 0x20, 0x45, b"\xf4\x01\xff")
+    with pytest.raises(ValueError):
+        delta2.DELTA2.setting_packet("ac_charge_watts", 1500, DeviceState())
+
+
+def test_energy_backup_toggle_keeps_the_reported_level():
+    state = DeviceState(settings={"energy_backup_percent": 35})
+    p = MAX.setting_packet("energy_backup", True, state)
+    assert _packet_bytes(p) == (0x21, 0x02, 0x20, 0x5E, bytes([1, 35, 0, 0]))
+    p = MAX.setting_packet("energy_backup_percent", 60, state)
+    assert p.payload == bytes([1, 60, 0, 0])
+
+
+def test_settings_are_read_back_from_the_heartbeats():
+    state = DeviceState()
+    ems = rawstruct.pack(delta2.EMS_HEARTBEAT, {"max_charge_soc": 85, "min_dsg_soc": 5})
+    MAX.handle_packet(state, _frame(delta2.SRC_EMS, delta2.CMD_ID_HEARTBEAT, ems))
+    inv = rawstruct.pack(
+        delta2.INV_DELTA, {"cfg_slow_chg_watts": 900, "cfg_pause_flag": 0}
+    )
+    MAX.handle_packet(state, _frame(delta2.SRC_INV, delta2.CMD_ID_HEARTBEAT, inv))
+    pd = rawstruct.pack(MAX.pd_layout, {"watthis_config": 1, "bp_power_soc": 40})
+    MAX.handle_packet(state, _frame(delta2.SRC_PD, delta2.CMD_ID_HEARTBEAT, pd))
+    assert state.settings == {
+        "max_charge_percent": 85,
+        "min_discharge_percent": 5,
+        "ac_charge_watts": 900,
+        "ac_charging": True,
+        "energy_backup": True,
+        "energy_backup_percent": 40,
+    }
+
+
+def test_raw_driver_offers_no_settings():
+    raw = devices.get_driver("raw")
+    assert raw.settings == ()
+    with pytest.raises(ValueError):
+        raw.setting_packet("max_charge_percent", 100, DeviceState())

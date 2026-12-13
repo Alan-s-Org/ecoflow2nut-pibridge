@@ -73,3 +73,15 @@ def test_every_protocol_driver_builds_every_output_kind():
             for enabled in (True, False):
                 packet = driver.output_packet(kind, enabled)
                 assert packet.payload, f"{name}/{kind} produced an empty payload"
+
+
+def test_parse_set_command() -> None:
+    from ecoflow_nut.main import parse_set_command
+
+    assert parse_set_command("set max_charge_percent 100") == (
+        "max_charge_percent",
+        "100",
+    )
+    assert parse_set_command("ac on") is None
+    with pytest.raises(ValueError):
+        parse_set_command("set max_charge_percent")

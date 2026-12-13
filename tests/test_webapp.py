@@ -620,3 +620,50 @@ def test_every_link_state_the_daemon_sets_has_a_label():
     assigned = set(re.findall(r'_link_state = "(\w+)"', daemon_src))
 
     assert assigned <= labelled, f"unlabelled link states: {sorted(assigned - labelled)}"
+
+
+async def _solar_client(forecast_fn) -> TestClient:
+    from aiohttp.test_utils import TestServer
+
+    server = WebServer(
+        WebConfig(),
+        state_provider=dict,
+        control=None,  # type: ignore[arg-type]
+        history=None,  # type: ignore[arg-type]
+        autoshutdown_status=dict,
+        get_settings=dict,
+        update_settings=None,  # type: ignore[arg-type]
+        energy=None,  # type: ignore[arg-type]
+        solar_forecast=forecast_fn,
+    )
+    client = TestClient(TestServer(server.build_app()))
+    await client.start_server()
+    return client
+
+
+async def test_solar_forecast_is_served_from_the_cache() -> None:
+    forecast = {"updated": 1, "source": "open-meteo", "hours": [], "days": []}
+    client = await _solar_client(lambda: forecast)
+    try:
+        resp = await client.get("/api/solar_forecast")
+        assert resp.status == 200
+        assert await resp.json() == forecast
+    finally:
+        await client.close()
+
+
+async def test_solar_forecast_before_the_first_poll() -> None:
+    client = await _solar_client(lambda: None)
+    try:
+        body = await (await client.get("/api/solar_forecast")).json()
+        assert body["updated"] is None and body["hours"] == []
+    finally:
+        await client.close()
+
+
+async def test_solar_forecast_404_when_weather_is_off() -> None:
+    client = await _solar_client(None)
+    try:
+        assert (await client.get("/api/solar_forecast")).status == 404
+    finally:
+        await client.close()
