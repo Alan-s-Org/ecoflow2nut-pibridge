@@ -406,9 +406,9 @@ async def test_solar_is_never_billed_as_grid_energy(tmp_path: Path) -> None:
 
         series = await store.energy_series("ecoflow", minutes=120, bucket_width=600)
         assert series, "the samples are there"
-        assert all((row["in_w"] or 0.0) == 0.0 for row in series), (
-            "the grid series must see none of the solar"
-        )
+        assert all(
+            (row["in_w"] or 0.0) == 0.0 for row in series
+        ), "the grid series must see none of the solar"
 
         money = compute_energy(series, 600, PricingConfig(enabled=True, price_hp=0.25))
         assert money["grid_kwh"] == 0.0
