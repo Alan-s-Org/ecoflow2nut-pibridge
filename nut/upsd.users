@@ -12,3 +12,19 @@
     password = changeme-admin
     actions = SET
     instcmds = ALL
+
+# One user per server sharing this battery (Unraid + two others, say). Each
+# server then has its own password and shows up under its own name in the upsd
+# log. Uncomment, set real passwords, and use them in each client's settings.
+#
+# [unraid]
+#     password = change-me-unraid
+#     upsmon secondary
+#
+# [server2]
+#     password = change-me-server2
+#     upsmon secondary
+#
+# [server3]
+#     password = change-me-server3
+#     upsmon secondary

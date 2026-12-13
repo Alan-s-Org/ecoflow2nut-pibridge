@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 from pathlib import Path
 
 from .config import NutConfig
@@ -18,6 +19,11 @@ from .state import DeviceState
 STATUS_ONLINE = "OL"
 STATUS_ON_BATTERY = "OB"
 STATUS_LOW_BATTERY = "LB"
+
+# The device pushes a frame about every second, and most frames change nothing
+# NUT reports. An unchanged file is still rewritten this often, so its mtime
+# keeps showing the bridge is alive to anyone who checks it.
+_REWRITE_UNCHANGED_SECONDS = 30.0
 
 # Runtime sentinel used when nothing is being drawn from the pack.
 _RUNTIME_IDLE_SECONDS = 99999
@@ -130,11 +136,17 @@ def render(variables: dict[str, str]) -> str:
 
 
 class NutWriter:
-    """Writes the dummy-ups ``.dev`` file atomically each poll cycle."""
+    """Writes the dummy-ups ``.dev`` file atomically when its content changes.
+
+    Skipping identical rewrites saves a create/chmod/rename per frame on the
+    bridge, and spares ``dummy-ups`` re-parsing a file that says the same thing.
+    """
 
     def __init__(self, config: NutConfig) -> None:
         self._config = config
         self._path = Path(config.dev_file_path)
+        self._last_content: str | None = None
+        self._last_write_monotonic = 0.0
 
     @property
     def path(self) -> Path:
@@ -144,7 +156,15 @@ class NutWriter:
         """Render the current state and atomically replace the ``.dev`` file."""
         variables = build_variables(state, self._config)
         content = render(variables)
-        self._atomic_write(content)
+        now = time.monotonic()
+        if (
+            content != self._last_content
+            or now - self._last_write_monotonic >= _REWRITE_UNCHANGED_SECONDS
+            or not self._path.exists()
+        ):
+            self._atomic_write(content)
+            self._last_content = content
+            self._last_write_monotonic = now
         return variables
 
     def _atomic_write(self, content: str) -> None:

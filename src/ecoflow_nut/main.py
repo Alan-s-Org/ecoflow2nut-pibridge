@@ -9,7 +9,9 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 import structlog
 
@@ -42,6 +44,39 @@ WATCHDOG_RECOVERY_HOLD_TICKS = 18
 # How often the retention window is applied. Deleting rows is cheap next to the
 # cost of scanning for them, so there is no reason to do it often.
 PRUNE_INTERVAL_SECONDS = 6 * 3600
+
+
+class QueryCache:
+    """A tiny time-boxed cache for the dashboard's history and energy queries.
+
+    A chart query scans the SQLite file, which on a Pi Zero costs real time;
+    every open dashboard asking for the same window inside the same bucket gets
+    the same answer, so it is computed once. Keys carry the bucket index, so a
+    window that has moved on to a new bucket is a miss, never a stale hit.
+    """
+
+    def __init__(self, max_entries: int = 32) -> None:
+        self._entries: dict[tuple[object, ...], tuple[float, Any]] = {}
+        self._max = max_entries
+
+    async def get(
+        self,
+        key: tuple[object, ...],
+        ttl: float,
+        compute: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        now = time.monotonic()
+        hit = self._entries.get(key)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+        value = await compute()
+        if len(self._entries) >= self._max:
+            # Drop expired entries first, then the oldest if still full.
+            self._entries = {k: v for k, v in self._entries.items() if v[0] > now}
+            while len(self._entries) >= self._max:
+                self._entries.pop(next(iter(self._entries)))
+        self._entries[key] = (now + ttl, value)
+        return value
 
 
 def seed_state() -> DeviceState:
@@ -128,6 +163,9 @@ class Daemon:
         self._store: object | None = None
         self._mqtt: object | None = None
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._last_logged: tuple[str, int | None] | None = None
+        # Short-lived results of chart queries, shared by every open dashboard.
+        self._query_cache = QueryCache()
 
     def request_stop(self, *_: object) -> None:
         log.info("daemon.stop_requested")
@@ -376,18 +414,21 @@ class Daemon:
         """Down-sampled history over an absolute window, for the UI's chart."""
         if self._store is None:
             return {"points": [], "bucket_seconds": 0}
-        points = await self._store.history(  # type: ignore[attr-defined]
-            self._config.nut.device_name,
-            max_points=max_points,
-            since=since,
-            until=until,
-        )
-        # Report the bucket width so the chart can label its resolution without
-        # re-deriving the arithmetic in JS (which would drift).
-        return {
-            "points": points,
-            "bucket_seconds": db.bucket_seconds(until - since, max_points),
-        }
+        bucket = db.bucket_seconds(until - since, max_points)
+        key = ("history", bucket, int(since) // bucket, int(until) // bucket)
+
+        async def _query() -> dict[str, object]:
+            points = await self._store.history(  # type: ignore[union-attr]
+                self._config.nut.device_name,
+                max_points=max_points,
+                since=since,
+                until=until,
+            )
+            # Report the bucket width so the chart can label its resolution
+            # without re-deriving the arithmetic in JS (which would drift).
+            return {"points": points, "bucket_seconds": bucket}
+
+        return await self._query_cache.get(key, min(bucket, 60), _query)
 
     async def _web_energy(self, *, since: float, until: float) -> dict[str, object]:
         """Energy + HC/HP cost summary over a window, for the UI."""
@@ -396,15 +437,21 @@ class Daemon:
         span = max(1.0, until - since)
         # ~one bucket per minute, capped so very long ranges stay cheap. Keep the
         # 60 s floor: compute_energy classifies buckets by local time-of-day, so
-        # sub-minute buckets add cost without adding accuracy.
-        bucket_seconds = max(60, int(span // 2000) or 60)
-        series = await self._store.energy_series(  # type: ignore[attr-defined]
-            self._config.nut.device_name,
-            0,
-            bucket_seconds,
-            since=since,
-            until=until,
-        )
+        # sub-minute buckets add cost without adding accuracy. Whole minutes also
+        # let the SQLite store read its per-minute rollup instead of raw rows.
+        bucket_seconds = max(60, -(-int(span // 2000) // 60) * 60)
+        key = ("energy", bucket_seconds, int(since) // 60, int(until) // 60)
+
+        async def _query() -> list[dict[str, object]]:
+            return await self._store.energy_series(  # type: ignore[union-attr, no-any-return]
+                self._config.nut.device_name,
+                0,
+                bucket_seconds,
+                since=since,
+                until=until,
+            )
+
+        series = await self._query_cache.get(key, 60, _query)
         summary = pricing.compute_energy(series, bucket_seconds, self._config.pricing)
         summary["enabled"] = True
         summary["minutes"] = round(span / 60)
@@ -592,7 +639,13 @@ class Daemon:
             self._mqtt.publish(self._web_state())  # type: ignore[attr-defined]
         if self._store is not None:
             self._record_sample(state, status, self._latest_runtime)
-        log.info(
+        # A frame arrives about every second. Logging each one at INFO filled the
+        # journal (and the SD card) with identical lines, so only a change of
+        # status or whole-percent SoC is worth INFO; the rest stays at DEBUG.
+        soc_whole = int(state.soc_percent) if state.soc_percent is not None else None
+        changed = (status, soc_whole) != self._last_logged
+        self._last_logged = (status, soc_whole)
+        (log.info if changed else log.debug)(
             "state.updated",
             soc=state.soc_percent,
             ac_in=state.ac_input_watts,

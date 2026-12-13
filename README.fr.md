@@ -214,6 +214,27 @@ ecoflow-nut-bridge -f` — cherchez `ble.authenticated` puis `state.updated`.
 > `auto_shutdown.cut_usb` à sa valeur par défaut `false` — couper l'USB tuerait
 > le pont lui-même.
 
+#### Garder un Pi Zero 2W réactif
+
+Le Zero 2W a quatre cœurs lents et 512 Mo de RAM. Le pont est réglé pour lui :
+
+* Le fichier d'état NUT n'est réécrit que si une valeur exposée à NUT change (et
+  au moins toutes les 30 s), pas à chaque trame envoyée par l'appareil.
+* `state.updated` n'est journalisé en INFO que si le statut ou le pourcentage
+  entier de charge change ; les autres trames passent en DEBUG. Gardez
+  `logging.level: INFO` pour que le journal n'écrive pas une ligne par seconde
+  sur la carte SD.
+* Les requêtes des graphiques lisent un agrégat SQLite par minute (colonne
+  d'horodatage entière + table `<table>_1m`), sont mises en cache jusqu'à une
+  minute et partagées entre tous les tableaux de bord ouverts, et un graphique en
+  direct ne relit l'historique qu'une fois par intervalle de regroupement. Une
+  base existante est migrée au premier démarrage après la mise à jour : comptez
+  jusqu'à une minute sur un Zero 2W avec 90 jours d'historique.
+
+Restez en systemd natif plutôt que Docker sur le Zero : Docker ajoute son propre
+démon, plus un second D-Bus et un `bluetoothd` dans le conteneur. Préférez SQLite
+à Postgres ici, et laissez `sqlite.min_interval_seconds` à 10 ou plus.
+
 ## 6. Référence de configuration
 
 Exemple annoté complet : [`config/config.example.yaml`](config/config.example.yaml).
@@ -322,6 +343,27 @@ Settings → **UPS Settings** :
 * IP du serveur NUT distant : l'hôte du pont.
 * Nom de l'UPS : `ecoflow`, port `4141`.
 * Identifiants : ceux de `monuser` dans `upsd.users`.
+
+### Plusieurs serveurs sur un seul DELTA 3
+
+`upsd` sert autant de clients qu'on veut : chaque serveur pointe simplement vers
+le même `ecoflow@<hôte-du-pont>:4141` en **secondaire** (le mode « remote »
+d'Unraid en est un). Configuration conseillée pour, par exemple, trois serveurs :
+
+1. Un utilisateur par serveur dans `/etc/nut/upsd.users` (des exemples sont en
+   commentaire dans le fichier fourni) : chacun a son propre mot de passe et
+   apparaît sous son nom dans le journal d'`upsd`. `upsc -c ecoflow@localhost:4141`
+   sur le pont liste les adresses des clients connectés.
+2. Échelonnez les arrêts côté clients, le moins important d'abord. Tous les
+   clients voient le même statut `OB` / `OB LB` au même instant, donc
+   l'échelonnement se règle dans chaque client : sur Unraid, la condition d'arrêt
+   des réglages UPS (niveau de batterie, autonomie restante ou durée sur
+   batterie ; par ex. 60 %, 40 %, puis `OB LB` à `low_battery_percent` pour le
+   dernier) ; sur un `upsmon` Linux classique, un minuteur `upssched` sur `ONBATT`.
+3. Si vous utilisez `auto_shutdown.min_load_watts`, réglez-le **au-dessus** de la
+   consommation de ce qui doit rester allumé (réseau) et **en dessous** de la
+   consommation avec le *plus petit* serveur encore au repos, pour que la coupure
+   attende l'arrêt du dernier serveur.
 
 ### Synology DSM
 

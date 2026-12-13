@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from ecoflow_nut.config import SqliteConfig
+from ecoflow_nut.db import bucket_seconds
 from ecoflow_nut.db_sqlite import SqliteTelemetryStore
 from ecoflow_nut.state import DeviceState
 
@@ -38,6 +39,20 @@ async def _store(tmp_path: Path, **kw: object) -> SqliteTelemetryStore:
     store = SqliteTelemetryStore(config)
     await store.connect()
     return store
+
+
+async def _record_at(
+    store: SqliteTelemetryStore, at: float, state: DeviceState, status: str
+) -> None:
+    """``record()`` as if the clock read ``at``.
+
+    Rewriting a row's timestamp after the fact would leave the per-minute rollup
+    (filled by the insert trigger) pointing at the original minute.
+    """
+    from unittest import mock
+
+    with mock.patch("ecoflow_nut.db_sqlite.time.time", return_value=at):
+        await store.record("ecoflow", state, status, 3600)
 
 
 async def test_connect_creates_file_and_parent(tmp_path: Path) -> None:
@@ -396,19 +411,14 @@ async def test_solar_is_never_billed_as_grid_energy(tmp_path: Path) -> None:
         )
         base = time.time() - 3600
         for i in range(6):
-            await store.record("ecoflow", solar, "OL", 3600)
-            store._conn.execute(  # type: ignore[union-attr]
-                "UPDATE ecoflow_samples SET ts = datetime(?, 'unixepoch') "
-                "WHERE rowid = (SELECT max(rowid) FROM ecoflow_samples)",
-                (base + i * 600,),
-            )
+            await _record_at(store, base + i * 600, solar, "OL")
         store._conn.commit()  # type: ignore[union-attr]
 
         series = await store.energy_series("ecoflow", minutes=120, bucket_width=600)
         assert series, "the samples are there"
-        assert all((row["in_w"] or 0.0) == 0.0 for row in series), (
-            "the grid series must see none of the solar"
-        )
+        assert all(
+            (row["in_w"] or 0.0) == 0.0 for row in series
+        ), "the grid series must see none of the solar"
 
         money = compute_energy(series, 600, PricingConfig(enabled=True, price_hp=0.25))
         assert money["grid_kwh"] == 0.0
@@ -434,12 +444,7 @@ async def test_mains_draw_is_still_billed(tmp_path: Path) -> None:
         )
         base = time.time() - 3600
         for i in range(6):
-            await store.record("ecoflow", grid, "OL", 3600)
-            store._conn.execute(  # type: ignore[union-attr]
-                "UPDATE ecoflow_samples SET ts = datetime(?, 'unixepoch') "
-                "WHERE rowid = (SELECT max(rowid) FROM ecoflow_samples)",
-                (base + i * 600,),
-            )
+            await _record_at(store, base + i * 600, grid, "OL")
         store._conn.commit()  # type: ignore[union-attr]
 
         series = await store.energy_series("ecoflow", minutes=120, bucket_width=600)
@@ -470,12 +475,7 @@ async def test_solar_reaches_the_savings_figure(tmp_path: Path) -> None:
         )
         base = time.time() - 3600
         for i in range(6):
-            await store.record("ecoflow", state, "OL", 3600)
-            store._conn.execute(  # type: ignore[union-attr]
-                "UPDATE ecoflow_samples SET ts = datetime(?, 'unixepoch') "
-                "WHERE rowid = (SELECT max(rowid) FROM ecoflow_samples)",
-                (base + i * 600,),
-            )
+            await _record_at(store, base + i * 600, state, "OL")
         store._conn.commit()  # type: ignore[union-attr]
 
         series = await store.energy_series("ecoflow", minutes=120, bucket_width=600)
@@ -485,5 +485,171 @@ async def test_solar_reaches_the_savings_figure(tmp_path: Path) -> None:
         assert money["total_cost"] == 0.0, "nothing was bought"
         assert money["solar_savings"] > 0, "but the sun did the work"
         assert money["net_saving"] == pytest.approx(money["load_cost"])
+    finally:
+        await store.close()
+
+
+# --------------------------------------------------------------------------- #
+# Integer epoch column + per-minute rollup
+# --------------------------------------------------------------------------- #
+def _insert_full(
+    store: SqliteTelemetryStore, at: int, soc: float | None, ac_out: float | None
+) -> None:
+    store._conn.execute(  # type: ignore[union-attr]
+        "INSERT INTO ecoflow_samples (t, device, soc_percent, ac_output_watts) "
+        "VALUES (?, 'ecoflow', ?, ?)",
+        (at, soc, ac_out),
+    )
+
+
+async def test_rollup_path_matches_a_raw_average(tmp_path: Path) -> None:
+    """Whole-minute buckets come from the rollup but must equal the raw mean,
+    including the clipped edge minutes and columns that are sometimes NULL."""
+    import random
+
+    rng = random.Random(42)
+    store = await _store(tmp_path)
+    try:
+        base = 1_700_000_000
+        rows = []
+        for _ in range(3000):
+            at = base + rng.randrange(0, 4 * 3600)
+            soc = rng.uniform(0, 100)
+            ac_out = None if rng.random() < 0.2 else rng.uniform(0, 500)
+            rows.append((at, soc, ac_out))
+            _insert_full(store, at, soc, ac_out)
+        store._conn.commit()  # type: ignore[union-attr]
+
+        since, until = base + 437, base + 3 * 3600 + 1234  # unaligned edges
+        points = await store.history("ecoflow", since=since, until=until, max_points=12)
+        bucket = bucket_seconds(until - since, 12)
+        assert bucket % 60 == 0, "this test must exercise the rollup path"
+        assert len(points) <= 12
+
+        expected: dict[int, tuple[list[float], list[float]]] = {}
+        for at, soc, ac_out in rows:
+            if since <= at < until:
+                socs, outs = expected.setdefault((at // bucket) * bucket, ([], []))
+                socs.append(soc)
+                if ac_out is not None:
+                    outs.append(ac_out)
+        assert len(points) == len(expected)
+        for p in points:
+            key = int(datetime.fromisoformat(p["ts"]).timestamp())
+            socs, outs = expected[key]
+            assert p["soc_percent"] == pytest.approx(sum(socs) / len(socs))
+            if outs:
+                assert p["ac_output_watts"] == pytest.approx(sum(outs) / len(outs))
+            else:
+                assert p["ac_output_watts"] is None
+    finally:
+        await store.close()
+
+
+async def test_energy_series_uses_rollup_and_matches_raw(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+    try:
+        base = 1_700_000_000 - 1_700_000_000 % 3600
+        for i in range(360):  # one sample every 10 s for an hour
+            _insert_full(store, base + i * 10, 50, 100 + (i % 6))
+        store._conn.commit()  # type: ignore[union-attr]
+        series = await store.energy_series(
+            "ecoflow", 0, 600, since=base, until=base + 3600
+        )
+        assert len(series) == 6
+        for s in series:
+            assert s["out_w"] == pytest.approx(102.5)
+    finally:
+        await store.close()
+
+
+async def test_old_database_is_migrated_in_place(tmp_path: Path) -> None:
+    """A database written before the epoch column keeps all its history."""
+    import sqlite3
+
+    db_path = tmp_path / "telemetry.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        CREATE TABLE ecoflow_samples (
+            ts TEXT NOT NULL DEFAULT (datetime('now')),
+            device TEXT NOT NULL,
+            soc_percent REAL, ac_input_watts REAL, ac_output_watts REAL,
+            usb_output_watts REAL, usbc_output_watts REAL, input_watts REAL,
+            output_watts REAL, runtime_seconds INTEGER, status TEXT,
+            ac_input_present INTEGER, ac_output_on INTEGER,
+            remain_charge_min INTEGER, remain_discharge_min INTEGER,
+            error_code INTEGER
+        );
+        CREATE INDEX ecoflow_samples_device_ts_idx ON ecoflow_samples (device, ts DESC);
+        """)
+    base = 1_700_000_000 - 1_700_000_000 % 3600
+    for i in range(120):
+        when = datetime.fromtimestamp(base + i * 30, tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute(
+            "INSERT INTO ecoflow_samples (ts, device, soc_percent) VALUES (?, ?, ?)",
+            (when, "ecoflow", float(i)),
+        )
+    conn.commit()
+    conn.close()
+
+    store = SqliteTelemetryStore(SqliteConfig(enabled=True, path=str(db_path)))
+    await store.connect()
+    try:
+        c = store._conn
+        assert c is not None
+        assert (
+            c.execute("SELECT count(*) FROM ecoflow_samples WHERE t IS NULL").fetchone()[
+                0
+            ]
+            == 0
+        )
+        assert c.execute("SELECT sum(n) FROM ecoflow_samples_1m").fetchone()[0] == 120
+        indexes = {r[1] for r in c.execute("PRAGMA index_list(ecoflow_samples)")}
+        assert "ecoflow_samples_device_ts_idx" not in indexes
+        points = await store.history(
+            "ecoflow", since=base, until=base + 3600, max_points=6
+        )
+        assert [p["soc_percent"] for p in points] == [
+            pytest.approx(9.5 + 20 * k) for k in range(6)
+        ]
+    finally:
+        await store.close()
+
+    # Re-opening an already migrated database must not double-count the rollup.
+    store = SqliteTelemetryStore(SqliteConfig(enabled=True, path=str(db_path)))
+    await store.connect()
+    try:
+        total = store._conn.execute(  # type: ignore[union-attr]
+            "SELECT sum(n) FROM ecoflow_samples_1m"
+        ).fetchone()[0]
+        assert total == 120
+    finally:
+        await store.close()
+
+
+async def test_record_feeds_the_rollup(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+    try:
+        await store.record("ecoflow", _state(80, 100), "OB", 3600)
+        row = store._conn.execute(  # type: ignore[union-attr]
+            "SELECT n, s_soc_percent, c_ac_output_watts FROM ecoflow_samples_1m"
+        ).fetchone()
+        assert tuple(row) == (1, 80.0, 1)
+    finally:
+        await store.close()
+
+
+async def test_prune_also_trims_the_rollup(tmp_path: Path) -> None:
+    store = await _store(tmp_path, retention_days=7)
+    try:
+        now = int(time.time())
+        _insert_full(store, now - 30 * 86400, 10, None)
+        _insert_full(store, now - 86400, 20, None)
+        store._conn.commit()  # type: ignore[union-attr]
+        await store.prune("ecoflow")
+        kept = store._conn.execute(  # type: ignore[union-attr]
+            "SELECT s_soc_percent FROM ecoflow_samples_1m"
+        ).fetchall()
+        assert [r[0] for r in kept] == [20.0]
     finally:
         await store.close()

@@ -261,9 +261,9 @@ async def test_watchdog_reconnects_before_it_restarts_the_process(tmp_path, monk
         await daemon._watchdog()
 
     assert exc.value.code == 70, "gives up eventually so the supervisor restarts us"
-    assert len(disconnects) == main_mod.WATCHDOG_MAX_RECOVERIES + 1, (
-        "one release per reconnect attempt, plus one before exiting"
-    )
+    assert (
+        len(disconnects) == main_mod.WATCHDOG_MAX_RECOVERIES + 1
+    ), "one release per reconnect attempt, plus one before exiting"
 
 
 async def test_watchdog_stands_down_once_the_link_recovers(tmp_path, monkeypatch):
@@ -317,3 +317,24 @@ async def test_watchdog_escalates_when_there_is_nothing_to_disconnect(
     with pytest.raises(SystemExit) as exc:
         await daemon._watchdog()
     assert exc.value.code == 70
+
+
+async def test_query_cache_shares_a_result_until_it_expires(monkeypatch) -> None:
+    import ecoflow_nut.main as main_mod
+
+    clock = [100.0]
+    monkeypatch.setattr(main_mod.time, "monotonic", lambda: clock[0])
+    cache = main_mod.QueryCache(max_entries=2)
+    calls = []
+
+    async def compute() -> int:
+        calls.append(1)
+        return len(calls)
+
+    assert await cache.get(("a",), 10, compute) == 1
+    assert await cache.get(("a",), 10, compute) == 1  # served from cache
+    clock[0] += 10
+    assert await cache.get(("a",), 10, compute) == 2  # expired, recomputed
+    await cache.get(("b",), 10, compute)
+    await cache.get(("c",), 10, compute)  # evicts the oldest, stays bounded
+    assert len(cache._entries) <= 2
