@@ -23,6 +23,8 @@ from .ble_client import EcoFlowBLE
 from .config import Config, load_config
 from .devices import OUTPUT_KINDS, DeviceDriver
 from .eve_outlet import EveOutlet
+from .event_log import EventLog, transitions
+from .nut_clients import fetch_clients, merge_servers
 from .nut_writer import NutWriter, derive_status
 from .settings_store import SettingsStore
 from .state import DeviceState
@@ -126,6 +128,9 @@ def configure_logging(level: str, fmt: str) -> None:
     )
 
 
+CLIENTS_INTERVAL_SECONDS = 15.0
+
+
 class Daemon:
     """Owns the BLE connection lifecycle, the poll loop and the watchdog."""
 
@@ -187,6 +192,11 @@ class Daemon:
         self._weather_wake = asyncio.Event()
         # Latest solar forecast, refreshed by the weather loop (see weather.py).
         self._solar_forecast: dict[str, object] | None = None
+        # Journal of events and servers seen by upsd (dashboard v2); all in memory.
+        self._events = EventLog()
+        self._servers: list[dict[str, object]] = []
+        self._unknown_clients: list[str] = []
+        self._prev_event_state: dict[str, object] | None = None
 
     def request_stop(self, *_: object) -> None:
         log.info("daemon.stop_requested")
@@ -205,6 +215,7 @@ class Daemon:
         watchdog = asyncio.create_task(self._watchdog())
         pruner = asyncio.create_task(self._prune_loop())
         weather_task = asyncio.create_task(self._weather_loop())
+        clients_task = asyncio.create_task(self._clients_loop())
         try:
             backoff = 1.0
             while not self._stop.is_set():
@@ -253,6 +264,7 @@ class Daemon:
             watchdog.cancel()
             pruner.cancel()
             weather_task.cancel()
+            clients_task.cancel()
             if control is not None:
                 control.close()
             self._remove_control_socket()
@@ -348,6 +360,7 @@ class Daemon:
                 solar_forecast=(
                     self._solar_forecast_view if self._config.weather.enabled else None
                 ),
+                event_log=lambda limit: self._events.recent(limit),
             )
             await web.start()
             self._web = web
@@ -402,6 +415,16 @@ class Daemon:
             # is waiting.
             "link_state": self._link_state,
             "link_error": self._link_error,
+            # Servers protected by the battery, as upsd sees them (dashboard v2).
+            "servers": self._servers,
+            "unknown_clients": self._unknown_clients,
+            "thresholds": {
+                "low_battery_percent": self._config.nut.thresholds.low_battery_percent,
+                "trigger_soc_percent": self._config.auto_shutdown.trigger_soc_percent,
+                "recover_soc_percent": self._config.auto_shutdown.recover_soc_percent,
+                "restore_on_recovery": self._config.auto_shutdown.restore_on_recovery,
+                "auto_shutdown_enabled": self._config.auto_shutdown.enabled,
+            },
         }
         if self._config.weather.enabled:
             common["weather"] = self._weather_status()
@@ -720,6 +743,7 @@ class Daemon:
         self._latest_status = status
         self._latest_runtime = int(variables.get("battery.runtime", "0"))
         self._latest_update_monotonic = now
+        self._journal({"status": status})
         # Push to any open dashboard before touching the store: the browser is
         # waiting on this, and a slow disk should not delay it. publish() never
         # blocks -- a client that cannot keep up drops frames instead.
@@ -789,17 +813,27 @@ class Daemon:
     def _handle_shutdown_action(self, action: ShutdownAction) -> None:
         cfg = self._config.auto_shutdown
         if action is ShutdownAction.ARMED:
+            self._events.add(
+                "arrêt auto",
+                f"Arrêt automatique armé (coupure AC à {cfg.trigger_soc_percent} %)",
+                time.time(),
+            )
             log.warning(
                 "auto_shutdown.armed",
                 trigger_soc=cfg.trigger_soc_percent,
                 grace_seconds=cfg.grace_period_seconds,
             )
         elif action is ShutdownAction.DISARMED:
+            self._events.add("arrêt auto", "Arrêt automatique désarmé", time.time())
             log.info("auto_shutdown.disarmed")
         elif action is ShutdownAction.CUT:
+            self._events.add(
+                "arrêt auto", "Sortie AC coupée (arrêt automatique)", time.time()
+            )
             log.critical("auto_shutdown.cut", outputs=self._cut_outputs())
             self._send_outputs(enabled=False)
         elif action is ShutdownAction.RESTORE:
+            self._events.add("arrêt auto", "Sortie AC rallumée", time.time())
             log.warning("auto_shutdown.restore", outputs=self._cut_outputs())
             self._send_outputs(enabled=True)
 
@@ -1021,6 +1055,49 @@ class Daemon:
             max_charge_percent=max_soc,
             ac_charge_watts=ac_watts,
         )
+
+    def _journal(
+        self,
+        state: dict[str, object] | None = None,
+        servers: list[dict[str, object]] | None = None,
+    ) -> None:
+        """Record what changed since the previous snapshot into the journal."""
+        new_state = state if state is not None else self._prev_event_state
+        new_servers = servers if servers is not None else self._servers
+        old_servers = self._servers if servers is not None else new_servers
+        if new_state is None:
+            return
+        now = time.time()
+        for kind, text in transitions(
+            self._prev_event_state, new_state, old_servers, new_servers
+        ):
+            self._events.add(kind, text, now)
+        self._prev_event_state = new_state
+
+    async def _clients_loop(self) -> None:
+        """Ask upsd every 15 s which servers are connected. Never raises."""
+        cfg = self._config
+        first = True
+        while not self._stop.is_set():
+            try:
+                clients = await fetch_clients(
+                    "127.0.0.1", cfg.nut.upsd_port, cfg.nut.device_name, timeout=3.0
+                )
+                if clients is not None:
+                    rows, unknown = merge_servers(cfg.servers, clients)
+                    if not first:
+                        self._journal(servers=rows)
+                    self._servers = rows
+                    self._unknown_clients = unknown
+                    first = False
+                elif self._servers:
+                    # upsd unreachable: nobody is verifiably connected.
+                    self._servers = [{**r, "connected": False} for r in self._servers]
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - never take the bridge down
+                log.debug("nut_clients.failed", error=str(exc))
+            await self._sleep_or_stop(CLIENTS_INTERVAL_SECONDS)
 
     async def _prune_loop(self) -> None:
         """Apply the store's retention window at startup, then periodically.

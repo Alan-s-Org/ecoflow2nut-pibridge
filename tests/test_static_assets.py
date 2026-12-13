@@ -102,9 +102,12 @@ def test_the_glass_blur_is_prefixed_for_safari() -> None:
     assert CSS.count("-webkit-backdrop-filter") >= CSS.count("\n  backdrop-filter")
 
 
-def test_the_reserve_marker_is_clipped_to_the_battery_orb() -> None:
-    """Its ends are the orb's full diameter, so at any level but half it would
-    otherwise stick out either side of the circle."""
-    clipped = re.search(r'<g clip-path="url\(#orbClip\)">(.*?)</g>', HTML, re.S)
-    assert clipped is not None
-    assert 'id="flowReserve"' in clipped.group(1)
+def test_the_hero_threshold_ticks_stay_inside_the_level_column() -> None:
+    """Les repères de seuil sont enfants de la colonne de charge, qui masque ce
+    qui déborde : un repère ne peut pas sortir de la colonne."""
+    column = re.search(
+        r'<div class="hero-col"[^>]*>(.*?)</div>\s*<div class="hero-body"', HTML, re.S
+    )
+    assert column is not None
+    assert 'id="tickLow"' in column.group(1) and 'id="tickCut"' in column.group(1)
+    assert "overflow: hidden" in _block(".hero-col")

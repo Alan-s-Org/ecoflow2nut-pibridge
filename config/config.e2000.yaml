@@ -161,3 +161,16 @@ weather:
   solar_kwp: null               # your panels' peak power (kWp) for the PV estimate
   solar_tilt: 15
   solar_azimuth: 0              # 0 = south, -90 = east, 90 = west
+
+# Servers protected by the battery, shown on the dashboard ("Serveurs protégés").
+# Each is a NUT client (upsmon) connected to upsd; the bridge asks upsd every
+# 15 s with LIST CLIENT and matches the connected addresses with this list.
+# `host` is the IP address upsd sees the client connect from. Optional; a client
+# that is not listed shows up as "unknown". Names and hosts must be unique.
+# servers:
+#   - name: Unraid principal
+#     host: 192.168.1.10
+#   - name: NAS backup
+#     host: 192.168.1.11
+#   - name: Proxmox
+#     host: 192.168.1.12

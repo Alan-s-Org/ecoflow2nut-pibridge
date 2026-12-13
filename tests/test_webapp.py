@@ -121,8 +121,8 @@ async def test_index_served(secured: TestClient) -> None:
     # filled in from /api/state, since the bridge drives several models.
     assert 'id="deviceModel"' in body
     assert "EcoFlow" in body
-    # Visual port + auto-shutdown status indicators are present.
-    for marker in ('id="stAc"', 'id="stUsb"', 'id="stDc"', 'id="asLed"'):
+    # État des trois sorties et échelle de l'arrêt automatique présents.
+    for marker in ('id="stAc"', 'id="stUsb"', 'id="stDc"', 'id="scaleNow"'):
         assert marker in body
     # The shell pulls in its stylesheet and script.
     assert "app.css" in body and "app.js" in body
