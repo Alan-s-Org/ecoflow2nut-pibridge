@@ -182,7 +182,7 @@ function heroModel(s) {
     };
   }
   const charging = (flow ?? 0) > 8;
-  const full = soc >= 99.5;
+  const full = soc >= 99;
   return {
     key: "ok", th, online, total,
     title: total ? "Sur secteur, tout est protégé" : "Sur secteur",
@@ -192,7 +192,9 @@ function heroModel(s) {
         ? `La batterie sera pleine dans ${frDuration(s.remain_charge_minutes)}.`
         : "Le secteur alimente la sortie.",
     tiles: [
-      ["Recharge", full ? "Pleine" : (charging ? frDuration(s.remain_charge_minutes) : "–"), "", full ? "100 %" : "avant 100 %"],
+      full ? ["Batterie", "Pleine", "", `${Math.round(soc)} %`]
+        : charging ? ["Recharge", frDuration(s.remain_charge_minutes), "", "avant 100 %"]
+        : ["Batterie", "Stable", "", "ni charge ni décharge"],
       ["Sortie", String(Math.round(s.output_watts ?? s.ac_output_watts ?? 0)), "W", total ? `${total} serveur${total > 1 ? "s" : ""} + le pont` : "branché sur la batterie"],
       ["Solaire", String(Math.round(solar)), "W", solar > 0 ? "en production" : "pas de production", "sun"],
       ["Sur batterie", frDuration(dischargeMin), "", "si coupure maintenant"],
@@ -214,6 +216,7 @@ function renderHero(s, m) {
     const t = el(id);
     t.style.bottom = `${v}%`;
     t.textContent = String(v);
+    t.dataset.v = String(v);
     t.title = `${label} à ${v} %`;
   }
 }
@@ -259,7 +262,11 @@ function renderNow(s, m) {
 
 function renderServers(s) {
   const servers = s.servers || [];
-  const unknown = s.unknown_clients || [];
+  const all = s.unknown_clients || [];
+  // upsmon du pont lui-même : ce n'est pas un serveur protégé, juste le Pi.
+  const isLocal = ip => ip === "::1" || ip === "127.0.0.1" || ip === "localhost";
+  const local = all.filter(isLocal);
+  const unknown = all.filter(ip => !isLocal(ip));
   el("#srvEmpty").hidden = servers.length > 0 || unknown.length > 0;
   const stop = (s.thresholds || DEFAULT_THRESHOLDS).low_battery_percent;
   el("#srvList").innerHTML = servers.map((x, i) => `
@@ -268,9 +275,12 @@ function renderServers(s) {
       <div><div class="n">${escapeHtml(x.name)}</div><div class="ip">${escapeHtml(x.host)}</div></div>
       <span class="st${x.connected ? "" : " off"}">${x.connected ? "En ligne" : "Hors ligne"}</span>
       <span class="chev">›</span></div>`).join("") +
-    unknown.map(ip => `<div class="unk"><span class="dt"></span>Client NUT inconnu : ` +
-      `<span class="mono">${escapeHtml(ip)}</span>` +
-      `<span class="muted">Déclarez-le dans <code>servers:</code> pour lui donner un nom.</span></div>`).join("");
+    local.slice(0, 1).map(() => `<div class="srv local"><span class="dt"></span>` +
+      `<div><div class="n">Ce pont</div><div class="ip">upsmon local</div></div>` +
+      `<span class="st">Surveille</span><span></span></div>`).join("") +
+    unknown.map((ip, i) => `<div class="unk${i === 0 ? " first" : ""}"><span class="dt"></span>Client NUT inconnu : ` +
+      `<span class="mono">${escapeHtml(ip)}</span></div>`).join("") +
+    (unknown.length ? `<p class="unk-hint">Déclarez ${unknown.length > 1 ? "ces machines" : "cette machine"} dans <code>servers:</code> pour ${unknown.length > 1 ? "leur" : "lui"} donner un nom.</p>` : "");
   dashState.stop = stop;
   if (dashState.openServer != null) renderServerPanel();
 }
@@ -312,21 +322,26 @@ function renderScale(s, m) {
     n.style.left = `${v}%`;
     n.textContent = text;
   };
-  pos("#mkCut", th.trigger_soc_percent, `${th.trigger_soc_percent} %`);
-  pos("#mkLow", th.low_battery_percent, `${th.low_battery_percent} %`);
-  pos("#mkBack", th.restore_on_recovery ? th.recover_soc_percent : null, `${th.recover_soc_percent} %`);
+  const same = Math.abs(th.trigger_soc_percent - th.low_battery_percent) < 1;
+  pos("#mkCut", same ? null : th.trigger_soc_percent, `${th.trigger_soc_percent} % · AC coupée`);
+  pos("#mkLow", th.low_battery_percent,
+    same ? `${th.low_battery_percent} % · arrêt + AC coupée` : `${th.low_battery_percent} % · arrêt serveurs`);
+  pos("#mkBack", th.restore_on_recovery ? th.recover_soc_percent : null, `${th.recover_soc_percent} % · reprise`);
   el("#scaleFill").style.width = `${soc ?? 0}%`;
   const now = el("#scaleNow");
   now.hidden = soc == null;
   now.style.left = `${soc ?? 0}%`;
   const autoCut = s.thresholds?.auto_shutdown_enabled !== false;
-  el("#scaleLegend").innerHTML =
-    `<div><b>${th.low_battery_percent} %</b>Les serveurs s'éteignent proprement, ensemble.</div>` +
-    `<div><b>${th.trigger_soc_percent} %</b>${autoCut
+  const items = [
+    [th.low_battery_percent, 0, "Les serveurs s'éteignent proprement, ensemble."],
+    [th.trigger_soc_percent, 1, autoCut
       ? "Le pont coupe la sortie AC pour protéger la batterie."
-      : "Coupure de l'AC par le pont : désactivée dans les réglages."}</div>` +
-    (th.restore_on_recovery
-      ? `<div><b>${th.recover_soc_percent} %</b>Retour du secteur : AC rallumée, les serveurs redémarrent.</div>` : "");
+      : "Coupure de l'AC par le pont : désactivée dans les réglages."],
+  ];
+  if (th.restore_on_recovery) items.push([th.recover_soc_percent, 2, "Retour du secteur : AC rallumée, les serveurs redémarrent."]);
+  // Du plus haut au plus bas : l'ordre dans lequel la batterie les franchit en se vidant.
+  items.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+  el("#scaleLegend").innerHTML = items.map(([v, , t]) => `<div><b>${v} %</b>${t}</div>`).join("");
 }
 
 /** Une sortie : l'interrupteur reflète l'état réellement rapporté par la batterie. */
@@ -421,6 +436,14 @@ async function loadForecast(force = false) {
   renderForecast();
 }
 
+const svgIcon = d => `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">${d}</svg>`;
+const ICON = {
+  sun: svgIcon('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'),
+  moon: svgIcon('<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>'),
+};
+// Haut de la piste des points dans une colonne : icône 18 + écart 4 + valeur ~16 + écart 4.
+const TRACE_TOP = 42;
+
 function renderForecast() {
   const f = dashState.forecast;
   if (!f) return;
@@ -439,19 +462,31 @@ function renderForecast() {
   const peak = Math.max(1, ...hours.map(h => h.pv_w));
   const cells = [];
   let night = 0;
-  const flush = () => { if (night) { cells.push(`<div class="h night"><span class="w">—</span><span class="bar"></span><span class="t">nuit</span></div>`); night = 0; } };
+  const pts = [];
+  let x = 0;
+  const flush = () => {
+    if (!night) return;
+    cells.push(`<div class="h night">${ICON.moon}<span class="w">—</span><span class="track"></span><span class="t">nuit</span></div>`);
+    x += 52; night = 0;
+  };
   for (const h of hours) {
     if (h.pv_w <= 0) { night++; continue; }
     flush();
     const d = new Date(h.t * 1000);
     const label = `${d.getHours()} h`;
     const first = d.getHours() <= 8 || cells.length === 0;
-    cells.push(`<div class="h${first ? " dv" : ""}"><span class="w">${h.pv_w}</span>` +
-      `<span class="bar"><i style="height:${Math.max(4, Math.round(h.pv_w / peak * 100))}%"></i></span>` +
-      `<span class="t">${label}</span></div>`);
+    const icon = ICON.sun;
+    cells.push(`<div class="h${first ? " dv" : ""}">${icon}<span class="w">${Math.round(h.pv_w)}</span>` +
+      `<span class="track"></span><span class="t">${label}</span></div>`);
+    pts.push([x + 21, h.pv_w]);
+    x += 42;
   }
   flush();
-  hrs.innerHTML = `<div class="hrs-in" title="Production estimée, en watts">${cells.join("")}</div>`;
+  const y = w => (44 - (w / peak) * 40).toFixed(1);
+  const trace = pts.length ? `<svg class="trace" style="top:${TRACE_TOP}px" width="${x}" height="48" viewBox="0 0 ${x} 48">` +
+    `<polyline fill="none" stroke="var(--text-dim)" stroke-width="1" stroke-dasharray="2 3" points="${pts.map(([a, w]) => `${a},${y(w)}`).join(" ")}"/>` +
+    pts.map(([a, w]) => `<circle cx="${a}" cy="${y(w)}" r="3" fill="var(--sun)"/>`).join("") + `</svg>` : "";
+  hrs.innerHTML = `<div class="hrs-in" title="Production estimée, en watts">${cells.join("")}${trace}</div>`;
   renderForecastText();
 }
 
