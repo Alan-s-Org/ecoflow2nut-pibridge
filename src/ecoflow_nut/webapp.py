@@ -45,6 +45,7 @@ ControlFn = Callable[[str, bool], Awaitable[str]]
 EveControlFn = Callable[[bool], Awaitable[str]]
 SwitchBotFn = Callable[[str], Awaitable[str]]
 AutoStatusFn = Callable[[], dict[str, Any]]
+EventLogFn = Callable[[int], list[dict[str, Any]]]
 GetSettingsFn = Callable[[], dict[str, Any]]
 UpdateSettingsFn = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
@@ -116,6 +117,7 @@ class WebServer:
         eve_control: EveControlFn | None = None,
         switchbot_press: SwitchBotFn | None = None,
         solar_forecast: Callable[[], dict[str, Any] | None] | None = None,
+        event_log: EventLogFn | None = None,
     ) -> None:
         self._config = config
         self._state_provider = state_provider
@@ -123,6 +125,7 @@ class WebServer:
         self._eve_control = eve_control
         self._switchbot_press = switchbot_press
         self._solar_forecast = solar_forecast
+        self._event_log = event_log
         self._history = history
         self._autoshutdown_status = autoshutdown_status
         self._get_settings = get_settings
@@ -153,6 +156,7 @@ class WebServer:
                 web.get("/api/events", self._handle_events),
                 web.get("/api/history", self._handle_history),
                 web.get("/api/energy", self._handle_energy),
+                web.get("/api/log", self._handle_log),
                 web.get("/api/autoshutdown", self._handle_autoshutdown_get),
                 web.get("/api/solar_forecast", self._handle_solar_forecast),
                 web.get("/api/auth/check", self._handle_auth_check),
@@ -353,6 +357,15 @@ class WebServer:
             return web.json_response({"enabled": False})
         since, until = _window_from_query(request, default_minutes=1440)
         return web.json_response(await self._energy(since=since, until=until))
+
+    async def _handle_log(self, request: web.Request) -> web.Response:
+        from aiohttp import web
+
+        self._require_read_auth(request)
+        if self._event_log is None:
+            raise web.HTTPNotFound(reason="event log not available")
+        limit = _int_query(request, "limit", 20, 1, 100)
+        return web.json_response({"events": self._event_log(limit)})
 
     async def _handle_autoshutdown_get(self, request: web.Request) -> web.Response:
         from aiohttp import web

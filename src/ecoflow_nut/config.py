@@ -73,6 +73,9 @@ class NutConfig:
     battery_capacity_wh: int = 1024
     realpower_nominal: int = 1800
     battery_warning_percent: int = 35
+    # Port upsd listens on, used to ask it which servers are connected
+    # (LIST CLIENT). Only read by the dashboard's "protected servers" card.
+    upsd_port: int = 4141
     battery_runtime_low_seconds: int = 300
     battery_type: str = "LiFePO4"
     battery_voltage_nominal: float = 51.2
@@ -305,6 +308,18 @@ class MqttConfig:
     tls: bool = False
 
 
+@dataclass(slots=True, frozen=True)
+class ServerConfig:
+    """A machine protected by the battery (a upsmon client of upsd).
+
+    ``host`` is the IP address upsd sees the client connect from; ``name`` is
+    what the dashboard shows.
+    """
+
+    name: str
+    host: str
+
+
 @dataclass(slots=True)
 class WeatherGuardConfig:
     """Storm mode and solar forecast, from free keyless weather sources.
@@ -362,6 +377,7 @@ class Config:
     pricing: PricingConfig = field(default_factory=PricingConfig)
     mqtt: MqttConfig = field(default_factory=MqttConfig)
     weather: WeatherGuardConfig = field(default_factory=WeatherGuardConfig)
+    servers: list[ServerConfig] = field(default_factory=list)
     # Local control socket: the running daemon listens here so the CLI can send
     # output commands over the daemon's existing BLE connection (the device only
     # allows one connection at a time).
@@ -414,6 +430,28 @@ def _validate_ecoflow(ecoflow: EcoflowConfig) -> None:
                 f"config: 'ecoflow.{key}' has leading or trailing whitespace "
                 f"({value!r}); it is used verbatim for authentication."
             )
+
+
+def _parse_servers(raw: Any) -> list[ServerConfig]:
+    """Read the ``servers:`` list; name and host are required, hosts unique."""
+    if raw in (None, ""):
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("config: 'servers' must be a list of {name, host}")
+    servers: list[ServerConfig] = []
+    seen: set[str] = set()
+    for i, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"config: servers[{i}] must have a name and a host")
+        name = str(item.get("name") or "").strip()
+        host = str(item.get("host") or "").strip()
+        if not name or not host:
+            raise ValueError(f"config: servers[{i}] needs both 'name' and 'host'")
+        if host in seen:
+            raise ValueError(f"config: servers: host {host!r} appears twice")
+        seen.add(host)
+        servers.append(ServerConfig(name=name, host=host))
+    return servers
 
 
 def load_config(path: str | Path) -> Config:
@@ -475,6 +513,7 @@ def load_config(path: str | Path) -> Config:
         mqtt=mqtt,
         weather=weather,
         pricing=pricing,
+        servers=_parse_servers(raw.get("servers")),
         control_socket_path=raw.get("control_socket_path", DEFAULT_CONTROL_SOCKET),
         settings_file=raw.get("settings_file", "/var/lib/ecoflow-nut/settings.json"),
     )
