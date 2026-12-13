@@ -696,5 +696,77 @@ def main() -> None:
     cli(obj={})
 
 
+@cli.command("set")
+@click.argument("setting", required=False)
+@click.argument("value", required=False)
+@click.pass_context
+def set_setting(ctx: click.Context, setting: str | None, value: str | None) -> None:
+    """Change a power-station setting, e.g. 'set max_charge_percent 100'.
+
+    Run without arguments to list the settings the configured model accepts.
+    """
+    from .devices import get_driver
+    from .state import DeviceState
+
+    config = load_config(ctx.obj["config_path"])
+    driver = get_driver(config.ecoflow.model)
+    if setting is None or value is None:
+        for s in driver.settings:
+            span = "on|off" if s.kind == "bool" else f"{s.minimum}-{s.maximum} {s.unit}"
+            click.echo(f"{s.key:<24} {span.strip():<14} {s.label}")
+        return
+    configure_logging(config.logging.level, config.logging.format)
+    try:
+        # Validated here so a typo fails fast; the daemon builds its own packet
+        # with the live state (some commands carry current values along).
+        packet = driver.setting_packet(setting, value, DeviceState())
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from None
+    command = f"set {setting} {value}"
+    resp = _send_via_socket(config.control_socket_path, command)
+    if resp is not None:
+        click.echo(f"daemon: {resp}")
+        if resp.startswith("error"):
+            raise SystemExit(1)
+        return
+    if setting == "energy_backup":
+        # Its command also carries the backup level, which only the daemon knows.
+        raise click.ClickException("energy_backup needs the daemon running")
+    click.echo("no running daemon; connecting directly...")
+    asyncio.run(_send(config, packet))
+    click.echo(f"sent (direct): {command}")
+
+
+@cli.command("weather")
+@click.pass_context
+def weather_check(ctx: click.Context) -> None:
+    """Poll the storm-mode weather sources once and print what they say.
+
+    Needs weather.latitude / weather.longitude. Does not touch the device.
+    """
+    from . import weather
+
+    config = load_config(ctx.obj["config_path"])
+    cfg = config.weather
+    if cfg.latitude is None or cfg.longitude is None:
+        raise click.ClickException("set weather.latitude and weather.longitude first")
+    check = weather.check_sources(cfg)
+    results = check.results
+    for r in results:
+        if not r.ok:
+            click.echo(f"{r.name}: ERREUR {r.error}")
+        elif r.reasons:
+            for reason in r.reasons:
+                click.echo(f"{r.name}: ALERTE {reason}")
+        else:
+            click.echo(f"{r.name}: rien à signaler")
+    alert = any(r.ok and r.reasons for r in results)
+    click.echo(f"=> {'ALERTE' if alert else 'calme'}")
+    if check.solar is not None:
+        for day in check.solar["days"]:
+            pv = "?" if day["pv_kwh"] is None else f"{day['pv_kwh']} kWh"
+            click.echo(f"soleil {day['date']} : {day['sun_hours']} h, production ~{pv}")
+
+
 if __name__ == "__main__":  # pragma: no cover
     main()

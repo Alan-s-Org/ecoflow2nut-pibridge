@@ -15,7 +15,7 @@ import structlog
 
 # ``db`` is safe to import eagerly: asyncpg is only referenced under TYPE_CHECKING,
 # so this pulls in the shared bucket arithmetic without the optional dependency.
-from . import db, devices, pricing, settings_store
+from . import db, devices, pricing, settings_store, weather
 from .autoshutdown import AutoShutdownController, EveIdleConfirmer, ShutdownAction
 from .ble_client import EcoFlowBLE
 from .config import Config, load_config
@@ -49,6 +49,16 @@ def seed_state() -> DeviceState:
     return DeviceState(
         soc_percent=100, ac_input_present=True, ac_input_watts=100, ac_output_watts=0
     )
+
+
+def parse_set_command(line: str) -> tuple[str, str] | None:
+    """Parse ``set <setting> <value>`` into ``(setting, value)``; None otherwise."""
+    parts = line.strip().split()
+    if not parts or parts[0].lower() != "set":
+        return None
+    if len(parts) != 3:
+        raise ValueError("usage: set <setting> <value>")
+    return parts[1].lower(), parts[2]
 
 
 def parse_control_command(line: str) -> tuple[str, bool]:
@@ -128,6 +138,17 @@ class Daemon:
         self._store: object | None = None
         self._mqtt: object | None = None
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        # Storm mode. State is persisted so a restart mid-storm stays in storm.
+        self._weather = weather.WeatherGuard(config.weather)
+        self._weather.restore(*weather.load_state(config.weather.state_file))
+        # The (max %, AC W) targets last sent to the device, so a profile is
+        # sent once per change rather than every poll. None = not sent yet.
+        self._weather_applied: tuple[int, int | None] | None = None
+        self._weather_apply_error: str = ""
+        self._weather_last_send = -1e9
+        self._weather_wake = asyncio.Event()
+        # Latest solar forecast, refreshed by the weather loop (see weather.py).
+        self._solar_forecast: dict[str, object] | None = None
 
     def request_stop(self, *_: object) -> None:
         log.info("daemon.stop_requested")
@@ -145,6 +166,7 @@ class Daemon:
         control = await self._start_control_server()
         watchdog = asyncio.create_task(self._watchdog())
         pruner = asyncio.create_task(self._prune_loop())
+        weather_task = asyncio.create_task(self._weather_loop())
         try:
             backoff = 1.0
             while not self._stop.is_set():
@@ -164,6 +186,8 @@ class Daemon:
                     self._link_error = None
                     backoff = 1.0
                     self._active_client = client
+                    # A profile change made while disconnected is sent now.
+                    self._weather_wake.set()
                     await self._poll_loop(client)
                 except asyncio.CancelledError:
                     raise
@@ -190,6 +214,7 @@ class Daemon:
         finally:
             watchdog.cancel()
             pruner.cancel()
+            weather_task.cancel()
             if control is not None:
                 control.close()
             self._remove_control_socket()
@@ -282,6 +307,9 @@ class Daemon:
                 switchbot_press=(
                     self.control_switchbot if self._switchbot is not None else None
                 ),
+                solar_forecast=(
+                    self._solar_forecast_view if self._config.weather.enabled else None
+                ),
             )
             await web.start()
             self._web = web
@@ -315,7 +343,7 @@ class Daemon:
         # The browser plots server timestamps, so it needs this host's clock to
         # place "now" -- a phone's clock can be minutes off. It also paces its
         # polling off the device's cadence rather than guessing.
-        common = {
+        common: dict[str, object] = {
             "server_time": time.time(),
             # How often a new reading actually appears. This is the number the
             # UI must pace itself against: poll_interval_seconds below is the
@@ -337,6 +365,8 @@ class Daemon:
             "link_state": self._link_state,
             "link_error": self._link_error,
         }
+        if self._config.weather.enabled:
+            common["weather"] = self._weather_status()
         if s is None:
             return {
                 "status": self._latest_status,
@@ -365,6 +395,7 @@ class Daemon:
             "remain_charge_minutes": s.remain_charge_minutes,
             "remain_discharge_minutes": s.remain_discharge_minutes,
             "error_code": s.error_code,
+            "device_settings": dict(s.settings),
             "status": self._latest_status,
             "runtime_seconds": self._latest_runtime,
             "updated_seconds_ago": age,
@@ -413,15 +444,41 @@ class Daemon:
         summary["bucket_seconds"] = bucket_seconds
         return summary
 
+    def _device_settings(self) -> dict[str, object]:
+        """Last values the device reported for its own settings, form-keyed."""
+        reported = self._latest_state.settings if self._latest_state else {}
+        return {
+            settings_store.DEVICE_PREFIX + s.key: reported.get(s.key)
+            for s in self._driver.settings
+        }
+
     def _get_settings(self) -> dict[str, object]:
         """Editable-settings schema + current values for the UI form."""
         return {
-            "fields": settings_store.schema(),
-            "values": settings_store.current_values(self._config),
+            "fields": settings_store.schema(self._driver.settings),
+            "values": {
+                **settings_store.current_values(self._config),
+                **self._device_settings(),
+            },
         }
 
     async def _update_settings(self, updates: dict[str, object]) -> dict[str, object]:
-        """Validate + apply edited settings live, persist, and echo new values."""
+        """Validate + apply edited settings live, persist, and echo new values.
+
+        ``device.*`` keys are the power station's own settings: they are sent to
+        the unit rather than stored, and the form reads them back from telemetry.
+        """
+        prefix = settings_store.DEVICE_PREFIX
+        device = {
+            k.removeprefix(prefix): v for k, v in updates.items() if k.startswith(prefix)
+        }
+        updates = {k: v for k, v in updates.items() if not k.startswith(prefix)}
+        state = self._latest_state or DeviceState()
+        for key, value in device.items():  # validate all before sending any
+            try:
+                self._driver.setting_packet(key, value, state)
+            except ValueError as exc:
+                raise ValueError(prefix + str(exc)) from None
         changed = settings_store.apply_updates(self._config, updates)  # raises ValueError
         if any(k.startswith("auto_shutdown.") for k in changed):
             # Rebuild the controller so the new policy (and its reset state) applies.
@@ -429,7 +486,22 @@ class Daemon:
         if changed:
             self._settings.save(self._config)
             log.info("settings.updated", keys=changed)
-        return {"values": settings_store.current_values(self._config), "changed": changed}
+        if any(k.startswith("weather.") for k in changed):
+            # A new mode or target is applied now, not at the next poll.
+            self._weather_wake.set()
+        for key, value in device.items():
+            await self.control_device_setting(key, value)  # RuntimeError if offline
+            changed.append(prefix + key)
+            await asyncio.sleep(0.3)
+        return {
+            "values": {
+                **settings_store.current_values(self._config),
+                **self._device_settings(),
+                # Echo what was just sent; telemetry confirms it a moment later.
+                **{prefix + k: v for k, v in device.items()},
+            },
+            "changed": changed,
+        }
 
     def _autoshutdown_status(self) -> dict[str, object]:
         cfg = self._config.auto_shutdown
@@ -462,6 +534,20 @@ class Daemon:
         await client.send_command_packet(self._driver.output_packet(kind, enabled))
         log.info("control.command", output=kind, enabled=enabled)
         return f"{kind} {'on' if enabled else 'off'}"
+
+    async def control_device_setting(self, key: str, value: object) -> str:
+        """Send one device setting over the live BLE connection. Raises on failure.
+
+        ValueError for a bad key/value, RuntimeError when disconnected.
+        """
+        state = self._latest_state or DeviceState()
+        packet = self._driver.setting_packet(key, value, state)
+        client = self._active_client
+        if client is None or not client.is_connected:
+            raise RuntimeError("not connected to device")
+        await client.send_command_packet(packet)
+        log.info("control.setting", setting=key, value=value)
+        return f"{key} = {value}"
 
     async def control_eve(self, enabled: bool) -> str:
         """Toggle the downstream HomeKit outlet. Raises on failure.
@@ -540,6 +626,12 @@ class Daemon:
             writer.close()
 
     async def _exec_control(self, line: str) -> str:
+        setting = parse_set_command(line)  # raises ValueError -> error
+        if setting is not None:
+            try:
+                return "ok: " + await self.control_device_setting(*setting)
+            except RuntimeError as exc:
+                return f"error: {exc}"
         kind, enabled = parse_control_command(line)  # raises ValueError -> error
         try:
             return "ok: " + await self.control_output(kind, enabled)
@@ -806,6 +898,76 @@ class Daemon:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+    # -- storm mode and solar forecast -------------------------------------- #
+    def _weather_status(self) -> dict[str, object]:
+        status = self._weather.status()
+        status["applied"] = self._weather_applied == self._weather.targets()
+        status["apply_error"] = self._weather_apply_error
+        return status
+
+    def _solar_forecast_view(self) -> dict[str, object] | None:
+        return self._solar_forecast
+
+    async def _weather_loop(self) -> None:
+        """Poll the weather sources and keep the device on the right profile."""
+        next_check = 0.0
+        while not self._stop.is_set():
+            cfg = self._config.weather
+            if cfg.enabled and time.monotonic() >= next_check:
+                next_check = time.monotonic() + max(5, cfg.poll_interval_minutes) * 60
+                check = await asyncio.to_thread(weather.check_sources, cfg)
+                for r in check.results:
+                    if not r.ok:
+                        log.warning("weather.source_failed", source=r.name, error=r.error)
+                if check.solar is not None:
+                    self._solar_forecast = check.solar
+                self._weather.observe(check.results, time.time())
+                await asyncio.to_thread(weather.save_state, cfg.state_file, self._weather)
+            if cfg.enabled:
+                await self._apply_weather_profile()
+            self._weather_wake.clear()
+            # Wake on a reconnect or a settings edit; otherwise re-check every
+            # minute so a missed send is retried without waiting a full poll.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._weather_wake.wait(), timeout=60)
+
+    async def _apply_weather_profile(self) -> None:
+        targets = self._weather.targets()
+        max_soc, ac_watts = targets
+        keys = {s.key for s in self._driver.settings}
+        # The unit reports its settings back: if the limit was changed behind
+        # our back (EcoFlow app, screen), send ours again.
+        reported = self._latest_state.settings if self._latest_state else {}
+        drifted = reported.get("max_charge_percent") not in (None, max_soc) or (
+            ac_watts is not None
+            and reported.get("ac_charge_watts") not in (None, ac_watts)
+        )
+        if targets == self._weather_applied and not drifted:
+            return
+        # A unit that keeps refusing a value must not be spammed every minute.
+        if drifted and time.monotonic() - self._weather_last_send < 600:
+            return
+        self._weather_last_send = time.monotonic()
+        sends: list[tuple[str, int]] = [("max_charge_percent", max_soc)]
+        if ac_watts is not None and "ac_charge_watts" in keys:
+            sends.append(("ac_charge_watts", ac_watts))
+        try:
+            for key, value in sends:
+                await self.control_device_setting(key, value)
+                await asyncio.sleep(0.3)
+        except Exception as exc:  # noqa: BLE001 - retried on the next pass
+            self._weather_apply_error = str(exc)
+            log.warning("weather.apply_failed", error=str(exc))
+            return
+        self._weather_applied = targets
+        self._weather_apply_error = ""
+        log.info(
+            "weather.profile_applied",
+            profile=self._weather.profile.value,
+            max_charge_percent=max_soc,
+            ac_charge_watts=ac_watts,
+        )
 
     async def _prune_loop(self) -> None:
         """Apply the store's retention window at startup, then periodically.

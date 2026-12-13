@@ -312,6 +312,62 @@ plus la sortie une fois qu'ils sont éteints. Au retour du secteur, avec
 redémarrent (s'ils sont réglés sur « rallumer au retour du secteur » dans leur
 BIOS).
 
+### Réglages EcoFlow
+
+Le pont pilote aussi les réglages de la batterie, depuis la CLI ou depuis le
+groupe « Réglages EcoFlow » de la page Réglages du tableau de bord. Les valeurs
+affichées sont celles que l'appareil remonte. La liste dépend du modèle :
+`ecoflow-nut set` sans argument affiche celle du modèle configuré.
+
+| Réglage | E2000 / DELTA 2 Max | DELTA 2 | DELTA 3 |
+|---|---|---|---|
+| `max_charge_percent` (50-100 %) | ✓ | ✓ | ✓ |
+| `min_discharge_percent` (0-30 %) | ✓ | ✓ | ✓ |
+| `ac_charge_watts` | 200-1800 W | 200-1200 W | 100-1500 W |
+| `ac_charging` (on/off) | ✓ | ✓ | |
+| `energy_backup`, `energy_backup_percent` | ✓ | ✓ | ✓ |
+| veilles AC/DC/appareil/écran, `output_memory`, `xboost`, `beep` | | | ✓ |
+
+```bash
+ecoflow-nut --config config.yaml set                       # liste
+ecoflow-nut --config config.yaml set max_charge_percent 100
+```
+
+Les commandes viennent de ha-ef-ble (opcodes DELTA 2 / DELTA 2 Max, et
+`pd335_sys.proto` pour le DELTA 3) : utilisées là-bas, pas encore testées sur une
+E2000 ici. Les veilles de l'E2000 sont visibles dans ses trames mais aucune
+commande connue ne les change : réglez-les dans l'app (à « jamais » pour des
+serveurs).
+
+### Mode intempéries
+
+Désactivé par défaut (`weather.enabled`). Au quotidien la charge est plafonnée
+(`normal_max_charge_percent`, 80 % par défaut) pour laisser de la place au
+solaire. Quand une intempérie est annoncée, la limite passe à
+`storm_max_charge_percent` (100 %), et la charge secteur à
+`storm_ac_charge_watts` si défini. On revient au réglage normal une fois toutes
+les sources calmes depuis `clear_after_hours` (6 h).
+
+Sources, gratuites et sans clé, interrogées toutes les 30 min :
+
+- **NHC** (`CurrentStorms.json`) : tout système tropical actif à moins de
+  `nhc_radius_km` (600 km) du site ;
+- **Open-Meteo** : orage prévu, ou rafales ≥ `gust_threshold_kmh` (70 km/h), dans
+  les `forecast_hours` (24 h) à venir.
+
+Une source injoignable ne change jamais le mode : une coupure d'Internet pendant
+un cyclone ne fait pas redescendre la limite. L'état est conservé au redémarrage.
+`weather.mode` force `storm` ou `normal` à la main (`auto` suit la météo). Si
+quelqu'un change la limite depuis l'app EcoFlow, le pont la renvoie (au plus une
+fois toutes les 10 min). `ecoflow-nut weather` interroge les sources une fois
+pour tester.
+
+Le même appel Open-Meteo fournit la **prévision d'ensoleillement** :
+`GET /api/solar_forecast` (heures d'ensoleillement par jour, et production
+estimée si `solar_kwp`, `solar_tilt` et `solar_azimuth` sont renseignés ;
+azimut 0 = sud, -90 = est). Le démon la met en cache, l'API ne déclenche aucun
+appel.
+
 ## 7. Configuration du client NUT
 
 ### Unraid (client NUT intégré)

@@ -495,7 +495,7 @@ async def _next_event(resp, timeout: float = 5.0) -> dict:
         if not line:
             raise AssertionError("stream closed")
         if line.startswith(b"data: "):
-            return json.loads(line[len(b"data: "):])
+            return json.loads(line[len(b"data: ") :])
 
 
 async def test_events_stream_opens_with_the_current_state(harness: _Harness) -> None:
@@ -580,7 +580,7 @@ async def test_events_stream_honours_read_auth(harness: _Harness) -> None:
 
 
 def test_state_says_what_the_link_is_doing(tmp_path):
-    """"awaiting device" alone cannot distinguish a reconnect from a dead device.
+    """ "awaiting device" alone cannot distinguish a reconnect from a dead device.
 
     A four-second reconnect and a station that is genuinely gone rendered
     identically, which is precisely what makes a healthy link look flaky.
@@ -603,9 +603,9 @@ def test_state_says_what_the_link_is_doing(tmp_path):
     daemon._link_error = "device DC:06:75:A8:3E:29 not found during scan"
     payload = daemon._web_state()
     assert payload["link_state"] == "error"
-    assert "not found during scan" in payload["link_error"], (
-        "the reason has to reach the dashboard, not just the journal"
-    )
+    assert (
+        "not found during scan" in payload["link_error"]
+    ), "the reason has to reach the dashboard, not just the journal"
 
 
 def test_every_link_state_the_daemon_sets_has_a_label():
@@ -620,3 +620,50 @@ def test_every_link_state_the_daemon_sets_has_a_label():
     assigned = set(re.findall(r'_link_state = "(\w+)"', daemon_src))
 
     assert assigned <= labelled, f"unlabelled link states: {sorted(assigned - labelled)}"
+
+
+async def _solar_client(forecast_fn) -> TestClient:
+    from aiohttp.test_utils import TestServer
+
+    server = WebServer(
+        WebConfig(),
+        state_provider=dict,
+        control=None,  # type: ignore[arg-type]
+        history=None,  # type: ignore[arg-type]
+        autoshutdown_status=dict,
+        get_settings=dict,
+        update_settings=None,  # type: ignore[arg-type]
+        energy=None,  # type: ignore[arg-type]
+        solar_forecast=forecast_fn,
+    )
+    client = TestClient(TestServer(server.build_app()))
+    await client.start_server()
+    return client
+
+
+async def test_solar_forecast_is_served_from_the_cache() -> None:
+    forecast = {"updated": 1, "source": "open-meteo", "hours": [], "days": []}
+    client = await _solar_client(lambda: forecast)
+    try:
+        resp = await client.get("/api/solar_forecast")
+        assert resp.status == 200
+        assert await resp.json() == forecast
+    finally:
+        await client.close()
+
+
+async def test_solar_forecast_before_the_first_poll() -> None:
+    client = await _solar_client(lambda: None)
+    try:
+        body = await (await client.get("/api/solar_forecast")).json()
+        assert body["updated"] is None and body["hours"] == []
+    finally:
+        await client.close()
+
+
+async def test_solar_forecast_404_when_weather_is_off() -> None:
+    client = await _solar_client(None)
+    try:
+        assert (await client.get("/api/solar_forecast")).status == 404
+    finally:
+        await client.close()

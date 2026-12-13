@@ -766,6 +766,41 @@ values are also editable live from the web UI's Settings panel.
 > there is no per-day price history, so a mid-history tariff change re-prices all
 > past days at the new rate.)
 
+### EcoFlow settings
+
+The bridge also drives the power station's own settings, from the CLI or the
+"Réglages EcoFlow" group of the dashboard's Settings page (values shown are the
+ones the unit reports back). The list depends on the model; `ecoflow-nut set`
+with no arguments prints it. E2000 / DELTA 2 Max and DELTA 2:
+`max_charge_percent`, `min_discharge_percent`, `ac_charge_watts`, `ac_charging`,
+`energy_backup`, `energy_backup_percent`. DELTA 3 adds standby timers,
+`output_memory`, `xboost` and `beep`, and has no `ac_charging`.
+
+```bash
+ecoflow-nut --config config.yaml set max_charge_percent 100
+```
+
+Commands come from ha-ef-ble (DELTA 2 / DELTA 2 Max opcodes, `pd335_sys.proto`
+for the DELTA 3): used there, not yet tested on an E2000 here.
+
+### Storm mode
+
+Disabled by default (`weather.enabled`). Day to day the charge limit stays at
+`normal_max_charge_percent` (80 %) to leave room for solar. When severe weather
+is forecast it goes to `storm_max_charge_percent` (100 %), and AC charging to
+`storm_ac_charge_watts` if set, until every source has been quiet for
+`clear_after_hours` (6 h). Sources are free and keyless, polled every 30 min:
+NHC `CurrentStorms.json` (an active tropical system within `nhc_radius_km`) and
+Open-Meteo (a thunderstorm, or gusts at/above `gust_threshold_kmh`, within
+`forecast_hours`). An unreachable source never changes the mode, and the state
+survives restarts. `weather.mode` pins `storm` or `normal`; `ecoflow-nut weather`
+polls the sources once.
+
+The same Open-Meteo call feeds a **solar forecast** at `GET /api/solar_forecast`:
+sunshine hours per day, plus estimated PV output when `solar_kwp`, `solar_tilt`
+and `solar_azimuth` are set (azimuth 0 = south, -90 = east). The daemon caches
+it; the endpoint never calls out.
+
 ## 7. NUT client setup
 
 ### Unraid (built-in NUT client)

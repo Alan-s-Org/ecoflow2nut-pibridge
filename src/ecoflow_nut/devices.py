@@ -24,9 +24,10 @@ unrecognised serial from locking anyone out.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from . import delta2, delta3
+from .device_settings import DeviceSetting
 from .protocol import Packet
 from .state import DeviceState
 
@@ -83,6 +84,15 @@ class DeviceDriver(Protocol):
         """Build a command packet toggling ``kind`` (see ``OUTPUT_KINDS``)."""
         ...
 
+    @property
+    def settings(self) -> tuple[DeviceSetting, ...]:
+        """The writable settings this model accepts (see ``device_settings``)."""
+        ...
+
+    def setting_packet(self, key: str, value: Any, state: DeviceState) -> Packet:
+        """Build the command changing one setting. ValueError if invalid."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class RawDriver:
@@ -115,6 +125,13 @@ class RawDriver:
             f"cannot control {kind!r}: ecoflow.model is 'raw', so no control "
             "opcodes are known for this device. Identify it with 'sniff' first."
         )
+
+    @property
+    def settings(self) -> tuple[DeviceSetting, ...]:
+        return ()
+
+    def setting_packet(self, key: str, value: Any, state: DeviceState) -> Packet:
+        raise ValueError(f"cannot set {key!r}: ecoflow.model is 'raw'")
 
 
 # Canonical model name -> driver.

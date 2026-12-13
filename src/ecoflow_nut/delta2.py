@@ -27,7 +27,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from . import device_settings as ds
 from . import rawstruct
+from .device_settings import DeviceSetting
 from .protocol import Packet
 from .rawstruct import Layout
 from .state import DeviceState
@@ -52,6 +54,15 @@ CMD_SET_CONTROL = 0x20
 CMD_ID_SET_USB = 0x22  # dst 0x02 (PD)
 CMD_ID_SET_DC_12V = 0x51  # dst 0x05 (MPPT)
 CMD_ID_SET_AC = 0x42  # dst is model specific (see Delta2Driver.ac_dst)
+
+# Settings opcodes (ha-ef-ble ``_delta2_base.py`` / ``delta2.py`` /
+# ``delta2_max.py``). Field-tested there, not yet on an E2000 here.
+CMD_ID_SET_MAX_CHG_SOC = 0x31  # dst 0x03 (EMS), payload [percent]
+CMD_ID_SET_MIN_DSG_SOC = 0x33  # dst 0x03 (EMS), payload [percent]
+CMD_ID_SET_AC_CHARGE = 0x45  # watts and pause flag, layout model specific
+CMD_ID_SET_ENERGY_BACKUP = 0x5E  # dst 0x02 (PD), payload [en, soc, 0, 0]
+# The DELTA 2 Max's AC-charge command comes from src 0x20, not 0x21.
+AC_CHARGE_SRC_MAX = 0x20
 
 PACKET_VERSION = 2
 
@@ -359,6 +370,11 @@ class Delta2Driver:
     # bites on frames with a non-zero seq[0], so a wrong value shows up as a
     # recognised message full of nonsense values -- check it with ``sniff``.
     xor_payload: bool
+    # AC charging power the model accepts (W).
+    ac_charge_max_watts: int = 1200
+    # The DELTA 2 Max carries AC-charge settings on the inverter and pads its
+    # command with two extra leading 0xFF bytes; the DELTA 2 uses the MPPT.
+    ac_charge_on_inverter: bool = False
     packet_version: int = PACKET_VERSION
     # This generation broadcasts its heartbeats unprompted, so an echo buys
     # nothing and costs a full-size write several times a second.
@@ -375,14 +391,22 @@ class Delta2Driver:
                 self._merge_pd(state, rawstruct.unpack(self.pd_layout, payload))
                 return True
             if src == SRC_EMS:
-                _merge_ems(state, rawstruct.unpack(EMS_HEARTBEAT, payload))
+                ems = rawstruct.unpack(EMS_HEARTBEAT, payload)
+                _merge_ems(state, ems)
+                _read_settings(state, ems, _EMS_SETTINGS)
                 return True
             if src == SRC_MPPT:
-                _merge_mppt(state, rawstruct.unpack(self.mppt_layout, payload))
+                mppt = rawstruct.unpack(self.mppt_layout, payload)
+                _merge_mppt(state, mppt)
+                if not self.ac_charge_on_inverter:
+                    _read_settings(state, mppt, _MPPT_AC_SETTINGS)
                 return True
         # The inverter's cmd_set differs between models, so match on src alone.
         if src == SRC_INV and cmd_id == CMD_ID_HEARTBEAT:
-            _merge_inv(state, rawstruct.unpack(INV_DELTA, payload))
+            inv = rawstruct.unpack(INV_DELTA, payload)
+            _merge_inv(state, inv)
+            if self.ac_charge_on_inverter:
+                _read_settings(state, inv, _INV_AC_SETTINGS)
             return True
         if cmd_id == CMD_ID_BMS_HEARTBEAT and cmd_set == CMD_SET_HEARTBEAT:
             # src 0x03 is the built-in pack; 0x06+ are attached extra batteries,
@@ -398,6 +422,7 @@ class Delta2Driver:
         if (v := pd.get("watts_out_sum")) is not None:
             state.output_watts = float(v)
         _merge_pd_ports(state, pd)
+        _read_settings(state, pd, _PD_SETTINGS)
         if (v := pd.get("soc")) is not None:
             state.update_soc(float(v), "pd")
         if self.ac_watts_from_pd:
@@ -430,6 +455,70 @@ class Delta2Driver:
 
     def set_dc_enabled_packet(self, enabled: bool) -> Packet:
         return self._control(SRC_MPPT, CMD_ID_SET_DC_12V, bytes([1 if enabled else 0]))
+
+    # -- settings ------------------------------------------------------------ #
+    @property
+    def settings(self) -> tuple[DeviceSetting, ...]:
+        return (
+            ds.MAX_CHARGE,
+            ds.MIN_DISCHARGE,
+            DeviceSetting(
+                "ac_charge_watts",
+                "int",
+                "Puissance de charge secteur",
+                200,
+                self.ac_charge_max_watts,
+                "W",
+            ),
+            DeviceSetting(
+                "ac_charging",
+                "bool",
+                "Charge secteur active",
+                help="Désactivé = la batterie ne se recharge plus sur le secteur.",
+            ),
+            ds.ENERGY_BACKUP,
+            ds.ENERGY_BACKUP_PERCENT,
+        )
+
+    def setting_packet(self, key: str, value: Any, state: DeviceState) -> Packet:
+        """Build the command for one setting. ValueError if invalid.
+
+        ``state`` supplies what the command needs but the caller did not set:
+        the energy-backup command always carries both the switch and the level.
+        """
+        number = ds.coerce_value(ds.find(self.settings, key), value)
+        current = state.settings
+        if key == "max_charge_percent":
+            low = current.get("min_discharge_percent")
+            if isinstance(low, int) and not isinstance(low, bool) and number < low:
+                raise ValueError(f"{key}: must be >= the discharge limit ({low} %)")
+            return self._control(SRC_EMS, CMD_ID_SET_MAX_CHG_SOC, bytes([number]))
+        if key == "min_discharge_percent":
+            high = current.get("max_charge_percent")
+            if isinstance(high, int) and not isinstance(high, bool) and number > high:
+                raise ValueError(f"{key}: must be <= the charge limit ({high} %)")
+            return self._control(SRC_EMS, CMD_ID_SET_MIN_DSG_SOC, bytes([number]))
+        if key == "ac_charge_watts":
+            return self._ac_charge(number.to_bytes(2, "little") + b"\xff")
+        if key == "ac_charging":
+            return self._ac_charge(b"\xff\xff" + bytes([0 if number else 1]))
+        if key in ("energy_backup", "energy_backup_percent"):
+            if key == "energy_backup":
+                enabled, level = bool(number), current.get("energy_backup_percent")
+            else:
+                enabled, level = True, number
+            if not isinstance(level, int) or isinstance(level, bool):
+                level = 50  # the app's default when no level is known yet
+            payload = bytes([1 if enabled else 0, level, 0, 0])
+            return self._control(SRC_PD, CMD_ID_SET_ENERGY_BACKUP, payload)
+        raise ValueError(f"unknown device setting for this model: {key}")
+
+    def _ac_charge(self, body: bytes) -> Packet:
+        if self.ac_charge_on_inverter:
+            packet = self._control(SRC_INV, CMD_ID_SET_AC_CHARGE, b"\xff\xff" + body)
+            packet.src = AC_CHARGE_SRC_MAX
+            return packet
+        return self._control(SRC_MPPT, CMD_ID_SET_AC_CHARGE, body)
 
     def _control(self, dst: int, cmd_id: int, payload: bytes) -> Packet:
         return Packet(
@@ -469,6 +558,31 @@ def _merge_pd_ports(state: DeviceState, pd: dict[str, Any]) -> None:
         state.dc_output_watts = float(v)
     if (v := pd.get("dc_out_state")) is not None:
         state.dc_output_on = bool(v)
+
+
+# Heartbeat field -> (setting key, converter), per subsystem.
+_EMS_SETTINGS = {
+    "max_charge_soc": ("max_charge_percent", int),
+    "min_dsg_soc": ("min_discharge_percent", int),
+}
+_PD_SETTINGS = {
+    "watthis_config": ("energy_backup", lambda v: v == 1),
+    "bp_power_soc": ("energy_backup_percent", int),
+}
+_INV_AC_SETTINGS = {
+    "cfg_slow_chg_watts": ("ac_charge_watts", int),
+    "cfg_pause_flag": ("ac_charging", lambda v: v == 0),
+}
+_MPPT_AC_SETTINGS = {
+    "cfg_chg_watts": ("ac_charge_watts", int),
+    "chg_pause_flag": ("ac_charging", lambda v: v == 0),
+}
+
+
+def _read_settings(state: DeviceState, frame: dict[str, Any], table: dict) -> None:
+    for field, (key, convert) in table.items():
+        if (v := frame.get(field)) is not None:
+            state.settings[key] = convert(v)
 
 
 # What the device sends for "I have no estimate": 5999 minutes, which renders
@@ -571,6 +685,8 @@ DELTA2_MAX = Delta2Driver(
     ac_dst=SRC_INV,
     ac_watts_from_pd=False,
     xor_payload=False,
+    ac_charge_max_watts=1800,
+    ac_charge_on_inverter=True,
 )
 
 DELTA2 = Delta2Driver(

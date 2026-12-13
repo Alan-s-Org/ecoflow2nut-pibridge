@@ -13,7 +13,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from . import device_settings as ds
 from . import protocol
+from .device_settings import DeviceSetting
 from .protocol import Packet, ProtoField
 from .state import DeviceState
 
@@ -177,6 +179,7 @@ def merge_display_payload(state: DeviceState, payload: bytes) -> None:
         state.remain_discharge_minutes = int(v)
     if (v := fields.get(F_ERRCODE)) is not None:
         state.error_code = int(v)
+    state.settings.update(read_settings(fields))
 
 
 def _merge_usb(state: DeviceState, fields: dict[int, Any]) -> None:
@@ -236,6 +239,137 @@ def set_dc_enabled_packet(enabled: bool) -> Packet:
     return _config_packet(CFG_DC_12V_OUT_OPEN, enabled)
 
 
+# --- Device settings (ConfigWrite) ----------------------------------------- #
+# Field numbers read from the serialized ``pd335_sys.proto`` descriptor in
+# ha-ef-ble (``pd335_sys_pb2.py``): ConfigWrite to set, DisplayPropertyUpload to
+# read the current value back. Like the output toggles above, verified against
+# the proto, not yet on a real unit.
+CFG_ENERGY_BACKUP = 43  # nested CfgEnergyBackup {1: energy_backup_en, 2: start_soc}
+CFG_AC_IN_CHG_MODE = 125
+AC_IN_CHG_MODE_SELF_DEF_POW = 0  # "custom power": needed for the W setting to stick
+
+
+@dataclass(frozen=True, slots=True)
+class _Cfg:
+    """Where one setting lives in ConfigWrite and in DisplayPropertyUpload."""
+
+    field: int
+    read: int | None
+    parent: int | None = None
+    extra: tuple[tuple[int, int], ...] = ()
+
+
+SETTINGS: tuple[DeviceSetting, ...] = (
+    ds.MAX_CHARGE,
+    ds.MIN_DISCHARGE,
+    DeviceSetting(
+        "ac_charge_watts",
+        "int",
+        "Puissance de charge secteur",
+        100,
+        1500,
+        "W",
+    ),
+    DeviceSetting(
+        "ac_standby_minutes",
+        "int",
+        "Mise en veille AC",
+        0,
+        1440,
+        "min",
+        "0 = jamais. À laisser à 0 pour des serveurs.",
+    ),
+    DeviceSetting(
+        "dc_standby_minutes", "int", "Mise en veille DC", 0, 1440, "min", "0 = jamais."
+    ),
+    DeviceSetting(
+        "device_standby_minutes",
+        "int",
+        "Mise en veille de l'appareil",
+        0,
+        1440,
+        "min",
+        "0 = jamais. À laisser à 0 pour des serveurs.",
+    ),
+    DeviceSetting(
+        "screen_off_seconds",
+        "int",
+        "Extinction de l'écran",
+        0,
+        1800,
+        "s",
+        "0 = jamais.",
+    ),
+    DeviceSetting(
+        "output_memory",
+        "bool",
+        "Mémoire des sorties",
+        help="Rallume les sorties dans leur dernier état après un redémarrage.",
+    ),
+    ds.ENERGY_BACKUP,
+    ds.ENERGY_BACKUP_PERCENT,
+    DeviceSetting("xboost", "bool", "X-Boost"),
+    DeviceSetting("beep", "bool", "Bip"),
+)
+
+_CFG: dict[str, _Cfg] = {
+    "max_charge_percent": _Cfg(33, 270),  # cfg_max_chg_soc / cms_max_chg_soc
+    "min_discharge_percent": _Cfg(34, 271),  # cfg_min_dsg_soc / cms_min_dsg_soc
+    # cfg_plug_in_info_ac_in_chg_pow_max, sent with cfg_ac_in_chg_mode = custom
+    "ac_charge_watts": _Cfg(
+        54, 209, extra=((CFG_AC_IN_CHG_MODE, AC_IN_CHG_MODE_SELF_DEF_POW),)
+    ),
+    "ac_standby_minutes": _Cfg(10, 19),
+    "dc_standby_minutes": _Cfg(11, 20),
+    "device_standby_minutes": _Cfg(13, 17),
+    "screen_off_seconds": _Cfg(12, 18),
+    "output_memory": _Cfg(141, 147),  # cfg_output_power_off_memory
+    "energy_backup": _Cfg(1, 7, parent=CFG_ENERGY_BACKUP),
+    "energy_backup_percent": _Cfg(2, 8, parent=CFG_ENERGY_BACKUP, extra=((1, 1),)),
+    "xboost": _Cfg(25, 25),
+    "beep": _Cfg(9, 195),  # cfg_beep_en / en_beep
+}
+
+# Label the settings' read-back fields in the 'read --raw' dump too.
+SETTING_READ_FIELDS = {c.read: key for key, c in _CFG.items() if c.read is not None}
+DISPLAY_FIELD_NAMES.update({n: f"setting.{k}" for n, k in SETTING_READ_FIELDS.items()})
+
+
+def setting_packet(key: str, value: Any) -> Packet:
+    """Build the ConfigWrite packet for one setting. ValueError if invalid."""
+    setting = ds.find(SETTINGS, key)
+    number = ds.coerce_value(setting, value)
+    cfg = _CFG[key]
+    fields = [ProtoField(n, protocol.WIRE_VARINT, v) for n, v in cfg.extra]
+    fields.append(ProtoField(cfg.field, protocol.WIRE_VARINT, number))
+    if cfg.parent is not None:
+        fields = [
+            ProtoField(cfg.parent, protocol.WIRE_LEN, protocol.encode_message(fields))
+        ]
+    return Packet(
+        src=CONFIG_SRC,
+        dst=CONFIG_DST,
+        cmd_set=CONFIG_CMD_SET,
+        cmd_id=CONFIG_CMD_ID,
+        payload=protocol.encode_message(fields),
+        dsrc=0x01,
+        ddst=0x01,
+        version=CONFIG_VERSION,
+    )
+
+
+def read_settings(fields: dict[int, Any]) -> dict[str, int | bool]:
+    """Current setting values present in one DisplayPropertyUpload."""
+    kinds = {s.key: s.kind for s in SETTINGS}
+    out: dict[str, int | bool] = {}
+    for number, key in SETTING_READ_FIELDS.items():
+        value = fields.get(number)
+        if value is None or isinstance(value, bytes | bytearray | float):
+            continue
+        out[key] = bool(value) if kinds[key] == "bool" else int(value)
+    return out
+
+
 @dataclass(frozen=True, slots=True)
 class Delta3Driver:
     """The DELTA 3 (``pd335``) protocol as a device driver."""
@@ -262,6 +396,13 @@ class Delta3Driver:
         if kind == "dc":
             return set_dc_enabled_packet(enabled)
         raise ValueError(f"unknown output: {kind}")
+
+    @property
+    def settings(self) -> tuple[DeviceSetting, ...]:
+        return SETTINGS
+
+    def setting_packet(self, key: str, value: Any, state: DeviceState) -> Packet:
+        return setting_packet(key, value)
 
 
 DRIVER = Delta3Driver()

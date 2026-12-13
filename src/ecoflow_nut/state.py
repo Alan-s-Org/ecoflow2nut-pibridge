@@ -11,7 +11,7 @@ a rolling state and keeps the last-known value for anything a given frame omits.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # How much to trust each state-of-charge source, highest wins. A device may
 # publish SoC from several subsystems at different resolutions (a coarse integer
@@ -75,6 +75,9 @@ class DeviceState:
     # Which subsystem last set ``soc_percent`` (see ``SOC_PRIORITY``). Only used
     # by drivers that receive SoC from more than one subsystem.
     soc_source: str | None = None
+    # The device's own settings as it last reported them (see
+    # ``device_settings``), keyed like the driver's ``settings`` list.
+    settings: dict[str, int | bool] = field(default_factory=dict)
 
     @property
     def is_complete(self) -> bool:
