@@ -738,8 +738,10 @@ answers any chart whose buckets are whole minutes. Only the two clipped minutes
 at the window's edges are read from raw rows, so the averages are identical to a
 raw scan while a 30-day chart reads ~43k rows instead of ~260k (about 6x faster,
 measured on a 90-day, 10 s database). A database from an older version is
-migrated in place on the first start after the upgrade: expect that start to
-take up to a minute on a Pi Zero 2W with a full 90 days of history. Keep the file on local storage — SQLite over an
+migrated in place after the upgrade, in the background and in small chunks:
+the BLE link and NUT come up immediately, charts read raw rows until it is done,
+and `db.migration_done` in the journal marks the end (many minutes on a Pi Zero
+2W with a large database; an interrupted run resumes on the next start). Keep the file on local storage — SQLite over an
 NFS/SMB share is unreliable; use Postgres for a remote database.
 
 **Option B — Postgres (central/remote server).** For a shared database on

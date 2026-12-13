@@ -601,7 +601,9 @@ async def test_old_database_is_migrated_in_place(tmp_path: Path) -> None:
 
     store = SqliteTelemetryStore(SqliteConfig(enabled=True, path=str(db_path)))
     await store.connect()
+    await store.wait_migrated()
     try:
+        assert store.migrated
         c = store._conn
         assert c is not None
         assert (
@@ -658,5 +660,91 @@ async def test_prune_also_trims_the_rollup(tmp_path: Path) -> None:
             "SELECT s_soc_percent FROM ecoflow_samples_1m"
         ).fetchall()
         assert [r[0] for r in kept] == [20.0]
+    finally:
+        await store.close()
+
+
+async def test_migration_runs_in_the_background(tmp_path: Path, monkeypatch) -> None:
+    """connect() must not wait for the migration: the BLE link and NUT are held
+    up behind it otherwise (13+ minutes on a Pi Zero with a 742 MB database).
+    Samples recorded meanwhile land in the history exactly once."""
+    import sqlite3
+
+    import ecoflow_nut.db_sqlite as mod
+
+    monkeypatch.setattr(mod, "_MIGRATE_CHUNK_ROWS", 50)  # many small chunks
+    db_path = tmp_path / "telemetry.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE ecoflow_samples (ts TEXT NOT NULL DEFAULT (datetime('now')), "
+        "device TEXT NOT NULL, soc_percent REAL)"
+    )
+    now = int(time.time())
+    base = now - now % 3600 - 3600
+    for i in range(600):
+        when = datetime.fromtimestamp(base + i * 6, tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute(
+            "INSERT INTO ecoflow_samples (ts, device, soc_percent) "
+            "VALUES (?, 'ecoflow', 50)",
+            (when,),
+        )
+    conn.commit()
+    conn.close()
+
+    store = SqliteTelemetryStore(SqliteConfig(enabled=True, path=str(db_path)))
+    await store.connect()
+    try:
+        assert not store.migrated, "connect() waited for the whole migration"
+        # Recorded while the migration is still running.
+        await store.record("ecoflow", _state(80, 100), "OB", 3600)
+        # Queries answer (from raw rows) before the migration is done.
+        await store.history("ecoflow", since=base, until=now + 60, max_points=10)
+        await store.wait_migrated()
+        assert store.migrated
+        c = store._conn
+        assert c is not None
+        assert c.execute("PRAGMA user_version").fetchone()[0] == mod._SCHEMA_VERSION
+        assert c.execute("SELECT sum(n) FROM ecoflow_samples_1m").fetchone()[0] == 601
+    finally:
+        await store.close()
+
+
+async def test_close_stops_a_running_migration(tmp_path: Path, monkeypatch) -> None:
+    import sqlite3
+
+    import ecoflow_nut.db_sqlite as mod
+
+    monkeypatch.setattr(mod, "_MIGRATE_CHUNK_ROWS", 10)
+    db_path = tmp_path / "telemetry.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE ecoflow_samples (ts TEXT NOT NULL DEFAULT (datetime('now')), "
+        "device TEXT NOT NULL, soc_percent REAL)"
+    )
+    conn.executemany(
+        "INSERT INTO ecoflow_samples (device, soc_percent) VALUES ('ecoflow', ?)",
+        [(float(i),) for i in range(500)],
+    )
+    conn.commit()
+    conn.close()
+
+    store = SqliteTelemetryStore(SqliteConfig(enabled=True, path=str(db_path)))
+    await store.connect()
+    await store.close()  # must not hang or raise mid-migration
+
+    # The next start finishes the job.
+    store = SqliteTelemetryStore(SqliteConfig(enabled=True, path=str(db_path)))
+    await store.connect()
+    await store.wait_migrated()
+    try:
+        c = store._conn
+        assert c is not None
+        assert (
+            c.execute("SELECT count(*) FROM ecoflow_samples WHERE t IS NULL").fetchone()[
+                0
+            ]
+            == 0
+        )
+        assert c.execute("SELECT sum(n) FROM ecoflow_samples_1m").fetchone()[0] == 500
     finally:
         await store.close()

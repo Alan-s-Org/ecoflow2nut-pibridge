@@ -228,8 +228,11 @@ Le Zero 2W a quatre cœurs lents et 512 Mo de RAM. Le pont est réglé pour lui 
   d'horodatage entière + table `<table>_1m`), sont mises en cache jusqu'à une
   minute et partagées entre tous les tableaux de bord ouverts, et un graphique en
   direct ne relit l'historique qu'une fois par intervalle de regroupement. Une
-  base existante est migrée au premier démarrage après la mise à jour : comptez
-  jusqu'à une minute sur un Zero 2W avec 90 jours d'historique.
+  base existante est migrée après la mise à jour, en tâche de fond et par
+  petits morceaux : le BLE et NUT démarrent tout de suite, les graphiques lisent
+  les données brutes en attendant, et `db.migration_done` dans le journal marque
+  la fin (plusieurs minutes sur un Zero 2W avec une grosse base ; une migration
+  interrompue reprend au démarrage suivant).
 
 Restez en systemd natif plutôt que Docker sur le Zero : Docker ajoute son propre
 démon, plus un second D-Bus et un `bluetoothd` dans le conteneur. Préférez SQLite
