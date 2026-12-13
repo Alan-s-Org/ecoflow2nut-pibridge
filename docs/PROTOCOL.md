@@ -52,6 +52,32 @@ yielding SoC = 75 %, AC-in = 46.3 W, etc.
 The packet build/parse round-trips in tests, but the device's acceptance of
 these has **not** been confirmed on a real DELTA 3.
 
+### Settings (`delta3.DEVICE_SETTINGS`)
+
+Read from the serialized `pd335_sys_pb2.py` descriptor in ha-ef-ble. Write is a
+`ConfigWrite` field; the current value comes back in `DisplayPropertyUpload`.
+
+| Setting | ConfigWrite | # | Read back | # |
+|---|---|---|---|---|
+| charge limit | `cfg_max_chg_soc` | 33 | `cms_max_chg_soc` | 270 |
+| discharge limit | `cfg_min_dsg_soc` | 34 | `cms_min_dsg_soc` | 271 |
+| AC charge W | `cfg_plug_in_info_ac_in_chg_pow_max` (+ `cfg_ac_in_chg_mode`=0 at 125) | 54 | `plug_in_info_ac_in_chg_pow_max` | 209 |
+| AC standby | `cfg_ac_standby_time` | 10 | `ac_standby_time` | 19 |
+| DC standby | `cfg_dc_standby_time` | 11 | `dc_standby_time` | 20 |
+| device standby | `cfg_dev_standby_time` | 13 | `dev_standby_time` | 17 |
+| screen off | `cfg_screen_off_time` | 12 | `screen_off_time` | 18 |
+| output memory | `cfg_output_power_off_memory` | 141 | `output_power_off_memory` | 147 |
+| energy backup | `cfg_energy_backup` {1: en, 2: start_soc} | 43 | `energy_backup_en` / `_start_soc` | 7 / 8 |
+| X-Boost | `cfg_xboost_en` | 25 | `xboost_en` | 25 |
+| beep | `cfg_beep_en` | 9 | `en_beep` | 195 |
+
+The captured frames in `tests/data` decode to plausible values (limit 90 %,
+reserve 10 %, AC standby 0, beep on), which supports the read side.
+
+Not exposed yet: `cfg_storm_pattern` (93, EcoFlow's own cloud-driven "storm
+guard"), `cfg_bypass_out_disable` (26), `cfg_ups_alram` (88), `cfg_lcd_light`
+(14), smart generator (58-60), PV DC charge settings (126).
+
 ## Inspecting what the device actually sends
 
 The bridge decodes 13 fields; a real frame carries about **110**. Everything else

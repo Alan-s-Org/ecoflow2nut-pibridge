@@ -306,6 +306,8 @@ class WebServer:
             result = await self._update_settings(updates)
         except ValueError as exc:
             raise web.HTTPBadRequest(reason=str(exc)) from exc
+        except RuntimeError as exc:  # a device setting while the unit is offline
+            raise web.HTTPConflict(reason=str(exc)) from exc
         return web.json_response(result)
 
     async def _handle_control(self, request: web.Request) -> web.Response:

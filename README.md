@@ -699,6 +699,36 @@ values are also editable live from the web UI's Settings panel.
 > there is no per-day price history, so a mid-history tariff change re-prices all
 > past days at the new rate.)
 
+### EcoFlow settings
+
+The bridge also drives the DELTA 3's own settings, from the CLI or from the
+"Réglages EcoFlow" group of the dashboard's Settings page (values shown are the
+ones the unit reports back): `max_charge_percent` (50-100), `min_discharge_percent`
+(0-30), `ac_charge_watts` (100-1500), `ac_standby_minutes`, `dc_standby_minutes`,
+`device_standby_minutes` (0 = never; keep the AC and device ones at 0 for
+servers), `screen_off_seconds`, `output_memory`, `energy_backup`,
+`energy_backup_percent`, `xboost`, `beep`.
+
+```bash
+ecoflow-nut --config config.yaml set max_charge_percent 100
+```
+
+Field numbers come from `pd335_sys.proto` (ha-ef-ble), like the AC/USB/12V
+toggles: verified against the definition, not yet on a real unit.
+
+### Storm mode
+
+Disabled by default (`weather.enabled`). Day to day the charge limit stays at
+`normal_max_charge_percent` (80 %) to leave room for solar. When severe weather
+is forecast it goes to `storm_max_charge_percent` (100 %), and AC charging to
+`storm_ac_charge_watts` if set, until every source has been quiet for
+`clear_after_hours` (6 h). Sources are free and keyless, polled every 30 min:
+NHC `CurrentStorms.json` (an active tropical system within `nhc_radius_km`) and
+Open-Meteo (a thunderstorm, or gusts at/above `gust_threshold_kmh`, within
+`forecast_hours`). An unreachable source never changes the mode, and the state
+survives restarts. `weather.mode` pins `storm` or `normal`; `ecoflow-nut weather`
+polls the sources once.
+
 ## 7. NUT client setup
 
 ### Unraid (built-in NUT client)

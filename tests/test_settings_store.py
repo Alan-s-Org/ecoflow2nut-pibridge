@@ -21,7 +21,8 @@ def _config() -> Config:
 
 def test_schema_and_values_cover_same_keys() -> None:
     config = _config()
-    keys = {f["key"] for f in schema()}
+    # device.* keys are the DELTA 3's own settings, read back from telemetry.
+    keys = {f["key"] for f in schema() if not f["key"].startswith("device.")}
     assert keys == set(current_values(config))
     # A few expected keys are present.
     assert "auto_shutdown.trigger_soc_percent" in keys

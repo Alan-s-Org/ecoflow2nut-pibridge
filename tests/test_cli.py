@@ -60,3 +60,15 @@ def test_parse_control_command_rejects(line):
 
 def test_output_builders_cover_all_kinds():
     assert set(OUTPUT_BUILDERS) == {"ac", "usb", "dc"}
+
+
+def test_parse_set_command() -> None:
+    from ecoflow_nut.main import parse_set_command
+
+    assert parse_set_command("set max_charge_percent 100") == (
+        "max_charge_percent",
+        "100",
+    )
+    assert parse_set_command("ac on") is None
+    with pytest.raises(ValueError):
+        parse_set_command("set max_charge_percent")

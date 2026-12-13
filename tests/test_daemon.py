@@ -203,3 +203,83 @@ async def test_manual_override_cancels_the_wait(tmp_path: Path) -> None:
     assert task.cancelled() or task.done()
     assert eve.commanded == [False]
     assert daemon._eve_state is False
+
+
+# --- device settings + storm mode ------------------------------------------ #
+class _FakeClient:
+    is_connected = True
+
+    def __init__(self) -> None:
+        self.sent: list = []
+
+    async def send_command_packet(self, packet) -> None:
+        self.sent.append(packet)
+
+
+def _sent_fields(client: _FakeClient) -> list[dict]:
+    from ecoflow_nut.protocol import decode_message
+
+    return [decode_message(p.payload) for p in client.sent]
+
+
+async def test_device_settings_go_to_the_unit_not_the_settings_file(
+    tmp_path: Path,
+) -> None:
+    daemon = _daemon(tmp_path)
+    client = _FakeClient()
+    daemon._active_client = client
+    result = await daemon._update_settings({"device.max_charge_percent": 95})
+    assert _sent_fields(client) == [{33: 95}]
+    assert result["values"]["device.max_charge_percent"] == 95
+    assert "device.max_charge_percent" in result["changed"]
+    assert not (tmp_path / "settings.json").exists()
+
+
+async def test_bad_device_setting_sends_nothing(tmp_path: Path) -> None:
+    daemon = _daemon(tmp_path)
+    client = _FakeClient()
+    daemon._active_client = client
+    with pytest.raises(ValueError, match="device.max_charge_percent"):
+        await daemon._update_settings(
+            {"device.beep": True, "device.max_charge_percent": 10}
+        )
+    assert client.sent == []
+
+
+async def test_device_setting_while_offline_raises(tmp_path: Path) -> None:
+    daemon = _daemon(tmp_path)
+    with pytest.raises(RuntimeError):
+        await daemon._update_settings({"device.beep": False})
+
+
+async def test_storm_profile_is_sent_once_then_back_to_normal(tmp_path: Path) -> None:
+    from ecoflow_nut.weather import SourceResult
+
+    daemon = _daemon(tmp_path)
+    cfg = daemon._config.weather
+    cfg.enabled = True
+    cfg.storm_ac_charge_watts = 1500
+    client = _FakeClient()
+    daemon._active_client = client
+
+    await daemon._apply_weather_profile()  # normal profile: 80 %
+    assert _sent_fields(client) == [{33: 80}]
+    await daemon._apply_weather_profile()  # unchanged: nothing resent
+    assert len(client.sent) == 1
+
+    daemon._weather.observe([SourceResult("nhc", True, ["cyclone"])], now=0)
+    await daemon._apply_weather_profile()
+    assert _sent_fields(client)[1:] == [{33: 100}, {54: 1500, 125: 0}]
+
+    cfg.mode = "normal"
+    await daemon._apply_weather_profile()
+    assert _sent_fields(client)[-1] == {33: 80}
+    assert daemon._weather_status()["applied"] is True
+
+
+async def test_storm_profile_waits_for_a_connection(tmp_path: Path) -> None:
+    daemon = _daemon(tmp_path)
+    daemon._config.weather.enabled = True
+    await daemon._apply_weather_profile()
+    assert daemon._weather_status()["applied"] is False
+    assert "not connected" in daemon._weather_status()["apply_error"]

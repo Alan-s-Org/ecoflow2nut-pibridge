@@ -252,6 +252,39 @@ class PricingConfig:
 
 
 @dataclass(slots=True)
+class WeatherGuardConfig:
+    """Storm mode: charge to 100 % when severe weather is forecast.
+
+    Disabled by default. Needs the site's ``latitude`` / ``longitude``. Sources
+    are NHC (active tropical systems) and Open-Meteo (thunderstorms, gusts);
+    both are free and keyless. See ``weather.py``.
+    """
+
+    enabled: bool = False
+    latitude: float | None = None
+    longitude: float | None = None
+    # "auto" follows the weather; "storm" / "normal" pin that profile by hand.
+    mode: str = "auto"
+    poll_interval_minutes: int = 30
+    nhc_enabled: bool = True
+    # A tropical system within this distance of the site raises the alert.
+    nhc_radius_km: float = 600.0
+    open_meteo_enabled: bool = True
+    forecast_hours: int = 24
+    thunderstorm_alert: bool = True
+    # Forecast gusts at/above this raise the alert. None disables the gust test.
+    gust_threshold_kmh: float | None = 70.0
+    # Leave storm mode once every source has been quiet for this long.
+    clear_after_hours: float = 6.0
+    storm_max_charge_percent: int = 100
+    normal_max_charge_percent: int = 80
+    # AC charging power to set per profile (W). None leaves it untouched.
+    storm_ac_charge_watts: int | None = None
+    normal_ac_charge_watts: int | None = None
+    state_file: str = "/var/lib/ecoflow-nut/weather-state.json"
+
+
+@dataclass(slots=True)
 class Config:
     ecoflow: EcoflowConfig
     ble: BleConfig = field(default_factory=BleConfig)
@@ -264,6 +297,7 @@ class Config:
     postgres: PostgresConfig = field(default_factory=PostgresConfig)
     sqlite: SqliteConfig = field(default_factory=SqliteConfig)
     pricing: PricingConfig = field(default_factory=PricingConfig)
+    weather: WeatherGuardConfig = field(default_factory=WeatherGuardConfig)
     # Local control socket: the running daemon listens here so the CLI can send
     # output commands over the daemon's existing BLE connection (the device only
     # allows one connection at a time).
@@ -316,6 +350,7 @@ def load_config(path: str | Path) -> Config:
 
     sqlite = SqliteConfig(**_filter(SqliteConfig, raw.get("sqlite", {})))
     pricing = PricingConfig(**_filter(PricingConfig, raw.get("pricing", {})))
+    weather = WeatherGuardConfig(**_filter(WeatherGuardConfig, raw.get("weather", {})))
 
     return Config(
         ecoflow=ecoflow,
@@ -329,6 +364,7 @@ def load_config(path: str | Path) -> Config:
         postgres=postgres,
         sqlite=sqlite,
         pricing=pricing,
+        weather=weather,
         control_socket_path=raw.get("control_socket_path", DEFAULT_CONTROL_SOCKET),
         settings_file=raw.get("settings_file", "/var/lib/ecoflow-nut/settings.json"),
     )

@@ -340,7 +340,114 @@ FIELDS: tuple[Field, ...] = (
     ),
 )
 
+# --- Storm mode (weather.py) ---
+WEATHER_GROUP = "Mode intempéries"
+FIELDS += (
+    Field("weather.enabled", ("weather", "enabled"), "bool", "Activé", WEATHER_GROUP),
+    Field(
+        "weather.mode",
+        ("weather", "mode"),
+        "str",
+        "Mode",
+        WEATHER_GROUP,
+        help="auto = suit la météo ; storm = forcé à 100 % ; normal = forcé au "
+        "réglage solaire.",
+    ),
+    Field(
+        "weather.normal_max_charge_percent",
+        ("weather", "normal_max_charge_percent"),
+        "int",
+        "Charge max hors alerte %",
+        WEATHER_GROUP,
+        50,
+        100,
+        "Laisse de la marge au solaire.",
+    ),
+    Field(
+        "weather.storm_max_charge_percent",
+        ("weather", "storm_max_charge_percent"),
+        "int",
+        "Charge max pendant l'alerte %",
+        WEATHER_GROUP,
+        50,
+        100,
+    ),
+    Field(
+        "weather.storm_ac_charge_watts",
+        ("weather", "storm_ac_charge_watts"),
+        "int_or_null",
+        "Charge secteur pendant l'alerte (W)",
+        WEATHER_GROUP,
+        100,
+        1500,
+        "Vide = ne pas toucher.",
+    ),
+    Field(
+        "weather.normal_ac_charge_watts",
+        ("weather", "normal_ac_charge_watts"),
+        "int_or_null",
+        "Charge secteur hors alerte (W)",
+        WEATHER_GROUP,
+        100,
+        1500,
+        "Vide = ne pas toucher.",
+    ),
+    Field(
+        "weather.clear_after_hours",
+        ("weather", "clear_after_hours"),
+        "float",
+        "Fin d'alerte après (h)",
+        WEATHER_GROUP,
+        0,
+        168,
+        "Retour au réglage normal après ce délai sans alerte.",
+    ),
+    Field(
+        "weather.nhc_radius_km",
+        ("weather", "nhc_radius_km"),
+        "float",
+        "Rayon cyclones (km)",
+        WEATHER_GROUP,
+        50,
+        3000,
+        "Une tempête tropicale active plus proche déclenche l'alerte (NHC).",
+    ),
+    Field(
+        "weather.gust_threshold_kmh",
+        ("weather", "gust_threshold_kmh"),
+        "float_or_null",
+        "Seuil de rafales (km/h)",
+        WEATHER_GROUP,
+        20,
+        300,
+        "Rafales prévues au-dessus = alerte. Vide = ignoré.",
+    ),
+    Field(
+        "weather.thunderstorm_alert",
+        ("weather", "thunderstorm_alert"),
+        "bool",
+        "Alerte sur orage prévu",
+        WEATHER_GROUP,
+    ),
+    Field(
+        "weather.forecast_hours",
+        ("weather", "forecast_hours"),
+        "int",
+        "Horizon de prévision (h)",
+        WEATHER_GROUP,
+        1,
+        72,
+    ),
+)
+
 _FIELDS_BY_KEY = {f.key: f for f in FIELDS}
+
+# The DELTA 3's own settings share the form under this prefix. They are not part
+# of Config: the daemon sends them to the unit and reads them back from
+# telemetry, so they are listed in the schema but never stored here.
+DEVICE_PREFIX = "device."
+DEVICE_GROUP = "Réglages EcoFlow"
+WEATHER_MODES = ("auto", "storm", "normal")
 
 
 def schema() -> list[dict[str, Any]]:
@@ -357,6 +464,24 @@ def schema() -> list[dict[str, Any]]:
             "help": f.help,
         }
         for f in FIELDS
+    ] + _device_schema()
+
+
+def _device_schema() -> list[dict[str, Any]]:
+    from .delta3 import DEVICE_SETTINGS
+
+    return [
+        {
+            "key": DEVICE_PREFIX + s.key,
+            "label": s.label + (f" ({s.unit})" if s.unit else ""),
+            "group": DEVICE_GROUP,
+            "type": s.kind,
+            "min": s.minimum if s.kind == "int" else None,
+            "max": s.maximum if s.kind == "int" else None,
+            "step": 1 if s.kind == "int" else None,
+            "help": s.help,
+        }
+        for s in DEVICE_SETTINGS
     ]
 
 
@@ -439,6 +564,10 @@ def apply_updates(config: Config, updates: dict[str, Any]) -> list[str]:
     rec = coerced.get("auto_shutdown.recover_soc_percent")
     if trig is not None and rec is not None and rec < trig:
         raise ValueError("recover SoC % must be >= trigger SoC %")
+
+    mode = coerced.get("weather.mode")
+    if mode is not None and mode not in WEATHER_MODES:
+        raise ValueError("weather.mode: expected auto, storm or normal")
 
     changed: list[str] = []
     for key, value in coerced.items():

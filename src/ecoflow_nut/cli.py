@@ -278,6 +278,49 @@ _register_toggle(usb, "usb")
 _register_toggle(dc, "dc")
 
 
+def _settings_help() -> str:
+    from .delta3 import DEVICE_SETTINGS
+
+    lines = []
+    for s in DEVICE_SETTINGS:
+        span = "on|off" if s.kind == "bool" else f"{s.minimum}-{s.maximum} {s.unit}"
+        lines.append(f"  {s.key:<24} {span.strip()}")
+    return "\n".join(lines)
+
+
+@cli.command(
+    "set",
+    help=f"""Change a DELTA 3 setting, e.g. 'set max_charge_percent 100'.
+
+\b
+Settings:
+{_settings_help()}
+""",
+)
+@click.argument("setting")
+@click.argument("value")
+@click.pass_context
+def set_setting(ctx: click.Context, setting: str, value: str) -> None:
+    from .delta3 import setting_packet
+
+    config = load_config(ctx.obj["config_path"])
+    configure_logging(config.logging.level, config.logging.format)
+    try:
+        packet = setting_packet(setting, value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from None
+    command = f"set {setting} {value}"
+    resp = _send_via_socket(config.control_socket_path, command)
+    if resp is not None:
+        click.echo(f"daemon: {resp}")
+        if resp.startswith("error"):
+            raise SystemExit(1)
+        return
+    click.echo("no running daemon; connecting directly...")
+    asyncio.run(_send(config, packet))
+    click.echo(f"sent (direct): {command}")
+
+
 @cli.group()
 @click.pass_context
 def eve(ctx: click.Context) -> None:  # noqa: D401
@@ -489,3 +532,29 @@ def main() -> None:
 
 if __name__ == "__main__":  # pragma: no cover
     main()
+
+
+@cli.command("weather")
+@click.pass_context
+def weather_check(ctx: click.Context) -> None:
+    """Poll the storm-mode weather sources once and print what they say.
+
+    Needs weather.latitude / weather.longitude. Does not touch the device.
+    """
+    from . import weather
+
+    config = load_config(ctx.obj["config_path"])
+    cfg = config.weather
+    if cfg.latitude is None or cfg.longitude is None:
+        raise click.ClickException("set weather.latitude and weather.longitude first")
+    results = weather.check_sources(cfg)
+    for r in results:
+        if not r.ok:
+            click.echo(f"{r.name}: ERREUR {r.error}")
+        elif r.reasons:
+            for reason in r.reasons:
+                click.echo(f"{r.name}: ALERTE {reason}")
+        else:
+            click.echo(f"{r.name}: rien à signaler")
+    alert = any(r.ok and r.reasons for r in results)
+    click.echo(f"=> {'ALERTE' if alert else 'calme'}")

@@ -116,7 +116,9 @@ def test_decode_fields_sees_more_than_we_decode():
         packet = Packet.from_bytes(frame, xor_payload=True)
         seen.update(num for num, _, _ in decode_fields(packet.payload))
     assert len(seen) > 100
-    assert seen >= set(delta3.DISPLAY_FIELD_NAMES)
+    # Frames are partial: a setting's read-back field need not be in this capture.
+    settings = {st.read_field for st in delta3.DEVICE_SETTINGS}
+    assert seen >= set(delta3.DISPLAY_FIELD_NAMES) - settings
     undecoded = seen - set(delta3.DISPLAY_FIELD_NAMES)
     # The run of varints ending at flow_info_ac_out (367). One of these is very
     # likely a per-port flow flag, which would give USB a true ON/OFF state
@@ -254,7 +256,8 @@ def test_field_names_cover_every_decoded_constant():
         for name, value in vars(delta3).items()
         if name.startswith("F_") and isinstance(value, int)
     }
-    assert constants == set(delta3.DISPLAY_FIELD_NAMES)
+    settings = {st.read_field for st in delta3.DEVICE_SETTINGS}
+    assert constants | settings == set(delta3.DISPLAY_FIELD_NAMES)
 
 
 def test_state_merge_accumulates_across_frames():
@@ -299,3 +302,54 @@ def test_config_packet_builders_roundtrip():
         assert packet.cmd_id == delta3.CONFIG_CMD_ID
         decoded = Packet.from_bytes(packet.to_bytes())
         assert decode_message(decoded.payload)[field_num] == 1
+
+
+# --- device settings ------------------------------------------------------- #
+def _config_write_fields(packet: Packet) -> dict:
+    assert (packet.src, packet.dst, packet.cmd_set, packet.cmd_id) == (
+        delta3.CONFIG_SRC,
+        delta3.CONFIG_DST,
+        delta3.CONFIG_CMD_SET,
+        delta3.CONFIG_CMD_ID,
+    )
+    return decode_message(packet.payload)
+
+
+def test_settings_read_back_from_real_frames():
+    state = DeviceState()
+    for frame in REAL_FRAMES:
+        state.merge_display_payload(Packet.from_bytes(frame, xor_payload=True).payload)
+    assert state.settings["max_charge_percent"] == 90
+    assert state.settings["min_discharge_percent"] == 10
+    assert state.settings["ac_standby_minutes"] == 0
+    assert state.settings["beep"] is True
+    assert state.settings["xboost"] is False
+
+
+def test_max_charge_packet_uses_cfg_max_chg_soc():
+    fields = _config_write_fields(delta3.setting_packet("max_charge_percent", 100))
+    assert fields == {33: 100}
+
+
+def test_ac_charge_watts_also_selects_custom_power_mode():
+    fields = _config_write_fields(delta3.setting_packet("ac_charge_watts", 1200))
+    assert fields == {54: 1200, 125: 0}
+
+
+def test_energy_backup_percent_is_nested_and_enables_backup():
+    fields = _config_write_fields(delta3.setting_packet("energy_backup_percent", 40))
+    assert decode_message(fields[43]) == {1: 1, 2: 40}
+
+
+def test_bool_setting_accepts_on_off():
+    assert _config_write_fields(delta3.setting_packet("beep", "off")) == {9: 0}
+    assert _config_write_fields(delta3.setting_packet("xboost", True)) == {25: 1}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("max_charge_percent", 40), ("max_charge_percent", "abc"), ("beep", 3), ("nope", 1)],
+)
+def test_setting_packet_rejects_bad_input(key, value):
+    with pytest.raises(ValueError):
+        delta3.setting_packet(key, value)

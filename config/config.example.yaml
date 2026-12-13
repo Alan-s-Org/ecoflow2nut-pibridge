@@ -111,6 +111,32 @@ pricing:
   price_hc: 0.0             # off-peak price per kWh
   price_hp: 0.0             # peak price per kWh
 
+# Storm mode: when severe weather is forecast, raise the DELTA 3's charge limit
+# to 100 % (and optionally AC charging to full speed); once every source has
+# been quiet for clear_after_hours, go back to the "normal" limit that leaves
+# room for solar. Sources are free and keyless: NHC CurrentStorms.json (active
+# tropical systems) and the Open-Meteo forecast (thunderstorms, gusts). A
+# source that cannot be reached never changes the mode. Test the sources with
+# 'ecoflow-nut weather'. Most of this is also editable from the web UI.
+weather:
+  enabled: false
+  latitude: 17.90            # site position (example: Saint-Barthélemy)
+  longitude: -62.83
+  mode: auto                 # auto | storm (forced) | normal (forced)
+  poll_interval_minutes: 30
+  nhc_enabled: true
+  nhc_radius_km: 600         # tropical system closer than this = alert
+  open_meteo_enabled: true
+  forecast_hours: 24
+  thunderstorm_alert: true   # forecast thunderstorm = alert
+  gust_threshold_kmh: 70     # forecast gusts at/above this = alert (null = off)
+  clear_after_hours: 6       # quiet time before leaving storm mode
+  storm_max_charge_percent: 100
+  normal_max_charge_percent: 80
+  storm_ac_charge_watts: null   # e.g. 1500 to charge fast before the storm
+  normal_ac_charge_watts: null  # null = leave the device setting alone
+  state_file: "/var/lib/ecoflow-nut/weather-state.json"
+
 # Where the web UI persists live-edited settings (overlaid on this file at
 # startup). Lives in the systemd StateDirectory so it survives restarts.
 settings_file: "/var/lib/ecoflow-nut/settings.json"

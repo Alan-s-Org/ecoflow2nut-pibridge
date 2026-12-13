@@ -78,7 +78,24 @@ function renderState(s) {
     ? `chg ${fmtMinutes(s.remain_charge_minutes)}`
     : `dsg ${fmtMinutes(s.remain_discharge_minutes)}`);
   renderPorts(s);
+  renderWeather(s.weather);
   applyControlLock();
+}
+
+function renderWeather(w) {
+  el("#wxCard").hidden = !w;
+  if (!w) return;
+  const storm = w.profile === "storm";
+  const forced = w.mode !== "auto" ? " (forcé)" : "";
+  el("#wxLed").className = "led " + (storm ? "warn" : "on");
+  el("#wxState").textContent =
+    `${storm ? "Alerte" : "Normal"}${forced} · charge max ${w.target_max_charge_percent} %`;
+  const parts = [];
+  if (w.reasons && w.reasons.length) parts.push(w.reasons.join(" · "));
+  if (!w.applied) parts.push(w.apply_error ? `non appliqué : ${w.apply_error}` : "envoi en attente");
+  const errors = Object.keys(w.errors || {});
+  if (errors.length) parts.push(`source injoignable : ${errors.join(", ")}`);
+  el("#wxDetail").textContent = parts.join(" — ");
 }
 
 function renderAuto(a) {
