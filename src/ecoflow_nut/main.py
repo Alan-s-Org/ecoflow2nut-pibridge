@@ -1055,6 +1055,7 @@ class Daemon:
             max_charge_percent=max_soc,
             ac_charge_watts=ac_watts,
         )
+
     def _journal(
         self,
         state: dict[str, object] | None = None,
