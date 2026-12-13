@@ -421,6 +421,29 @@ d'Unraid en est un). Configuration conseillée pour, par exemple, trois serveurs
    consommation avec le *plus petit* serveur encore au repos, pour que la coupure
    attende l'arrêt du dernier serveur.
 
+### Serveurs protégés (tableau de bord)
+
+Le tableau de bord affiche une carte « Serveurs protégés ». Chaque serveur est un
+client `upsmon` connecté à `upsd` ; `upsd` les liste avec la commande en lecture
+`LIST CLIENT ecoflow` (sans identifiant). Le pont l'envoie toutes les 15 s au
+port `nut.upsd_port` (4141 par défaut) et croise les adresses obtenues avec la
+clé `servers:` de la configuration pour afficher un nom lisible :
+
+```yaml
+servers:
+  - name: Unraid principal
+    host: 192.168.1.10      # l'adresse IP que voit upsd, pas un nom DNS
+  - name: NAS backup
+    host: 192.168.1.11
+```
+
+Le nom et l'hôte sont obligatoires et un hôte ne peut apparaître qu'une fois.
+Un client connecté mais absent de la liste s'affiche comme « client NUT
+inconnu ». Si `upsd` est injoignable, les serveurs apparaissent hors ligne et le
+pont continue de tourner. Les connexions et déconnexions alimentent le journal
+« Derniers événements » (`GET /api/log`), gardé en mémoire uniquement : rien
+n'est écrit sur la carte SD, et le journal repart vide à chaque redémarrage.
+
 ### Synology DSM
 
 Panneau de configuration → **Matériel et alimentation → Onduleur** :

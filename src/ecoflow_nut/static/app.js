@@ -316,14 +316,8 @@ function wireGlobals() {
   el("#tokenDialog").querySelector("form").addEventListener("submit", submitToken);
 
   document.addEventListener("click", e => {
-    const btn = e.target.closest("[data-out]");
+    const btn = e.target.closest("[data-out]:not([data-sw])");
     if (btn) control(btn.dataset.out, btn.dataset.on === "1");
-  });
-  el("#asOn").addEventListener("click", async () => {
-    if (await setAutoShutdown(true)) schedule(0);
-  });
-  el("#asOff").addEventListener("click", async () => {
-    if (await setAutoShutdown(false)) schedule(0);
   });
   el("#sbPress").addEventListener("click", async () => {
     try {

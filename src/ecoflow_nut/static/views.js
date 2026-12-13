@@ -25,53 +25,6 @@ const sharedWindow = {
 // Dashboard
 // ---------------------------------------------------------------------- //
 
-function setPort(id, kind, text, title) {
-  const node = el("#" + id);
-  if (!node) return;
-  node.className = "pstat " + (kind === "on" ? "on" : kind === "off" ? "off" : "");
-  node.innerHTML = `<span class="led ${kind}"></span>${escapeHtml(text)}`;
-  node.title = title || "";
-}
-
-/** Each port reports a real flow flag; watts are shown alongside when drawing. */
-function portState(on, watts, unknownNote) {
-  const w = Math.round(watts ?? 0);
-  // Not every model reports a switch state for every port -- the DELTA 2
-  // generation sends no USB flag at all. Keep the LED honestly unknown rather
-  // than inferring one, but still show a draw we do know about: "? · 12W" is
-  // far more use than a bare "?" that reads like a broken tile.
-  if (on == null) return ["unknown", w > 0 ? `? · ${w}W` : "?", unknownNote];
-  if (!on) return ["off", "OFF", ""];
-  return ["on", w > 0 ? `ON · ${w}W` : "ON · idle", ""];
-}
-
-// Battery geometry, mirroring the SVG in index.html.
-const ORB = { top: 96, bottom: 204, left: 126, right: 234 };
-
-/** Fill the battery to `pct`, with a gently curved surface. */
-function orbSurface(pct) {
-  const span = ORB.bottom - ORB.top;
-  const level = ORB.bottom - (Math.max(0, Math.min(100, pct ?? 0)) / 100) * span;
-  // Flatten the wave as the battery empties or fills, so the surface never
-  // bulges outside the circle at the extremes.
-  const wave = Math.min(5, (ORB.bottom - level) / 6, (level - ORB.top) / 6);
-  const mid = (ORB.left + ORB.right) / 2;
-  return `M ${ORB.left} ${level} Q ${(ORB.left + mid) / 2} ${level - wave} ${mid} ${level}` +
-    ` T ${ORB.right} ${level} V ${ORB.bottom} H ${ORB.left} Z`;
-}
-
-function flowNode(circleId, valueId, wireId, watts, { absent = false } = {}) {
-  const node = el(circleId), value = el(valueId), wire = el(wireId);
-  if (!node) return;
-  const w = watts == null ? null : Math.round(watts);
-  // null means the model does not report this port at all, which is not the
-  // same as it reporting zero.
-  value.textContent = absent || w == null ? "–" : `${w}W`;
-  const live = w != null && w > 0;
-  node.classList.toggle("on", live);
-  wire?.classList.toggle("active", live);
-}
-
 /** Power into (+) or out of (-) the battery, and where the figure came from.
  *
  * The BMS reports the pack's own volts and amps, and that product is the
@@ -103,54 +56,6 @@ function netFlow(s) {
   return supply - draw;
 }
 
-// Below this the battery is neither charging nor draining in any meaningful
-// sense: conversion losses and rounding alone move the figure by a watt or two,
-// and a meter that flips its label on that noise is worse than no meter.
-const FLOW_DEADBAND_W = 8;
-
-/** Plain words for what the battery is doing, and why.
- *
- * The question this answers is not "how many watts" -- the number is right
- * there -- but whether solar is *filling* the battery or merely cancelling the
- * load. Those look identical on a wattage readout and completely different in
- * what they mean for the evening.
- */
-function batteryState(s, flow) {
-  const solar = s.solar_input_watts ?? 0;
-  const grid = s.ac_input_watts ?? 0;
-  if (flow == null) return { key: "idle", text: "–" };
-  if (flow > FLOW_DEADBAND_W) {
-    if (solar > 0 && grid <= 0) return { key: "charging", text: "Solar charging" };
-    if (solar > 0) return { key: "charging", text: "Charging · solar + grid" };
-    return { key: "charging", text: "Charging from grid" };
-  }
-  if (flow < -FLOW_DEADBAND_W) {
-    if (solar > 0) {
-      // The interesting middle: PV is carrying part of the load, the pack the
-      // rest. Not charging, but not unassisted discharge either.
-      return { key: "draining", text: "Solar offsetting · battery covering the rest" };
-    }
-    if (grid > 0) return { key: "draining", text: "Draining · grid not keeping up" };
-    return { key: "draining", text: "Running on battery" };
-  }
-  if (solar > 0) return { key: "level", text: "Solar covering the load" };
-  return { key: "level", text: "Holding steady" };
-}
-
-/** Signed fraction of full scale, compressed so small flows stay visible.
- *
- * Linear against a 2400 W rating would render a 30 W trickle as one pixel and
- * a 200 W surplus as eight, which is the range that matters most here. A
- * square-root curve keeps the small end readable while a full-rate charge
- * still reaches the end; the exact number is printed alongside, so the bar
- * only has to carry direction and rough size.
- */
-function meterFraction(flow, rated) {
-  const scale = Math.max(100, rated || 1000);
-  const unit = Math.min(1, Math.abs(flow) / scale);
-  return Math.sign(flow) * Math.sqrt(unit);
-}
-
 /** Which way the battery is going, and how long it has -- with a source.
  *
  * Direction cannot come from ups.status: OL means the mains are present, not
@@ -179,140 +84,6 @@ function timeLeft(s) {
   return { charging: false, text: ours, source: "estimate" };
 }
 
-/** The charge/discharge meter: direction, magnitude and what it means. */
-function renderBatteryMeter(s) {
-  const fill = el("#netFill");
-  if (!fill) return;
-  const reading = batteryFlow(s);
-  const flow = reading?.watts ?? null;
-  const state = batteryState(s, flow);
-
-  el("#battState").textContent = state.text;
-  const value = el("#netFlow");
-  value.textContent = flow == null
-    ? "–" : `${flow > 0 ? "+" : flow < 0 ? "−" : "±"}${Math.abs(Math.round(flow))} W`;
-  value.title = reading?.measured
-    ? "Measured at the battery by its own BMS. Positive means charging."
-    : "Inferred from inputs minus outputs, so short by the conversion losses.";
-
-  const frac = flow == null ? 0 : meterFraction(flow, s.rated_watts);
-  // The bar grows from the centre, so a negative flow moves its left edge out
-  // rather than its right.
-  fill.style.left = `${frac >= 0 ? 50 : 50 + frac * 50}%`;
-  fill.style.width = `${Math.abs(frac) * 50}%`;
-  fill.classList.toggle("charging", state.key === "charging");
-  fill.classList.toggle("draining", state.key === "draining");
-}
-
-function renderFlow(s) {
-  if (!el("#flow")) return;
-  flowNode("#nAcIn", "#flowAcIn", "#wAcIn", s.ac_input_watts);
-  flowNode("#nSolar", "#flowSolar", "#wSolar", s.solar_input_watts,
-    { absent: s.solar_input_watts == null });
-  flowNode("#nAcOut", "#flowAcOut", "#wAcOut", s.ac_output_watts);
-  flowNode("#nDc", "#flowDc", "#wDc", s.dc_output_watts);
-  flowNode("#nUsb", "#flowUsb", "#wUsb",
-    (s.usb_output_watts ?? 0) + (s.usbc_output_watts ?? 0));
-
-  const soc = s.soc_percent;
-  el("#flowSoc").textContent = soc == null ? "–" : `${Math.round(soc)}%`;
-  const fill = el("#flowFill");
-  fill.setAttribute("d", orbSurface(soc));
-  fill.classList.toggle("crit", soc != null && soc < 15);
-  fill.classList.toggle("warn", soc != null && soc >= 15 && soc < 30);
-
-  const left = timeLeft(s);
-  el("#flowRemain").textContent =
-    left.text === "–" ? "" : `${left.charging ? "full in" : "left"} ${left.text}`;
-}
-
-/** Mark the auto-shutdown trigger level, so headroom before a cut is visible. */
-function renderReserve(a) {
-  const line = el("#flowReserve");
-  if (!line) return;
-  const pct = a?.enabled ? a.trigger_soc_percent : null;
-  if (pct == null) { line.setAttribute("hidden", ""); return; }
-  line.removeAttribute("hidden");
-  const y = ORB.bottom - (Math.max(0, Math.min(100, pct)) / 100) * (ORB.bottom - ORB.top);
-  line.setAttribute("y1", y);
-  line.setAttribute("y2", y);
-}
-
-function renderPorts(s) {
-  // Where a port has a decoded flow flag these are the device's own states,
-  // never inferences from power draw.
-  setPort("stAc", ...portState(s.ac_output_on, s.ac_output_watts,
-    "The device has not reported an AC-output state."));
-
-  const usbW = (s.usb_output_watts ?? 0) + (s.usbc_output_watts ?? 0);
-  setPort("stUsb", ...portState(s.usb_output_on, usbW,
-    "The device has not reported a USB switch state. The On/Off buttons still work."));
-
-  setPort("stDc", ...portState(s.dc_output_on, s.dc_output_watts,
-    "The device has not reported a 12V DC state."));
-
-  el("#eveCtl").hidden = s.eve_enabled !== true;
-  if (s.eve_enabled === true) {
-    const on = s.eve_on;
-    setPort("stEve", on === true ? "on" : on === false ? "off" : "unknown",
-      on === true ? "ON" : on === false ? "OFF" : "?",
-      on == null ? "Unknown until first command." : "Last commanded state.");
-  }
-  el("#sbCtl").hidden = s.switchbot_enabled !== true;
-}
-
-function renderState(s) {
-  if (!s) return;
-  if (s.device_model) {
-    const heading = el("#deviceModel");
-    if (heading && heading.textContent !== s.device_model) {
-      heading.textContent = s.device_model;
-      document.title = `${s.device_model} · Bridge`;
-    }
-  }
-  // Only what the diagram cannot state itself: every port's watts are on it
-  // already, so repeating them here was four tiles saying nothing new.
-  const num = (id, value) => { el(id).textContent = value; };
-  num("#soc", s.soc_percent ?? "–");
-  num("#acInV", s.ac_input_voltage == null
-    ? "–" : `${Math.round(s.ac_input_voltage)} V`);
-  // Time-remaining lives on the battery itself; repeating it here would make
-  // this strip a second copy of the diagram again. Net flow is the thing the
-  // diagram implies but never states: which way the battery is going, and how
-  // hard. The station makes up whatever the inputs do not cover.
-  renderBatteryMeter(s);
-  renderFlow(s);
-  renderPorts(s);
-  applyControlLock();
-}
-
-function renderAuto(a) {
-  if (!a) return;
-  renderReserve(a);
-  let kind, text;
-  if (!a.enabled) { kind = "off"; text = "Disabled"; }
-  // Checked before `triggered`: the state machine latches that before any I/O,
-  // so while we hold for the outlet to go idle nothing has actually been cut.
-  else if (a.awaiting_eve_idle) {
-    kind = "warn";
-    text = a.eve_watts == null
-      ? "Waiting · outlet unreadable, holding cut"
-      : `Waiting for load to drop · ${Math.round(a.eve_watts)} W`;
-  }
-  else if (a.triggered) { kind = "crit"; text = "CUT sent"; }
-  else if (a.armed) {
-    kind = "warn";
-    text = "ARMED" + (a.seconds_until_cut != null
-      ? ` · cutting in ${Math.round(a.seconds_until_cut)}s` : "");
-  } else { kind = "on"; text = "Monitoring"; }
-  el("#asLed").className = "led " + kind;
-  el("#asState").textContent = text;
-  el("#asDetail").textContent =
-    `trigger ≤ ${a.trigger_soc_percent}%, recover ${a.recover_soc_percent}%, ` +
-    `grace ${a.grace_period_seconds}s, cuts: ` +
-    `${(a.cut_outputs || []).join(", ") || "none"}`;
-}
-
 /** Controls need both a configured token on the bridge and one in this browser. */
 export function applyControlLock() {
   const s = stateStore.get() || {};
@@ -321,14 +92,14 @@ export function applyControlLock() {
   // in memory, and reading storage directly would leave the UI locked.
   const hasToken = !!getToken();
   const locked = !controlEnabled || !hasToken;
-  for (const b of els("[data-out], #asOn, #asOff, #sbPress")) b.disabled = locked;
+  for (const b of els("[data-out], #sbPress")) b.disabled = locked;
   const saveBtn = el("#saveSettings");
   if (saveBtn) saveBtn.disabled = locked;
   const note = el("#controlNote");
   if (note) {
     note.textContent = !controlEnabled
-      ? "Controls disabled (no auth_token configured on the bridge)."
-      : !hasToken ? "Enter the control token to enable actions." : "";
+      ? "Commandes désactivées (aucun auth_token configuré sur le pont)."
+      : !hasToken ? "Saisissez le jeton de contrôle (icône 🔑) pour activer les commandes." : "";
   }
   const locked_note = el("#settingsLocked");
   if (locked_note) {
@@ -338,16 +109,441 @@ export function applyControlLock() {
   }
 }
 
-async function control(output, enabled) {
-  // Guard: turning USB off can kill a Pi powered from the station's USB port.
-  if (output === "usb" && !enabled) {
-    const ok = confirm(
-      "Turn the USB output OFF?\n\n" +
-      "If this bridge (e.g. a Raspberry Pi) is powered from the station's USB " +
-      "port, this cuts its OWN power — the dashboard and the bridge will go " +
-      "down.\n\nContinue only if you are sure nothing critical runs off USB.");
-    if (!ok) return;
+// ---------------------------------------------------------------------- //
+// Dashboard (v2, en français)
+// ---------------------------------------------------------------------- //
+
+const DEFAULT_THRESHOLDS = {
+  low_battery_percent: 25, trigger_soc_percent: 10,
+  recover_soc_percent: 30, restore_on_recovery: false,
+};
+const FR = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 1 });
+const watts = w => (w == null ? "–" : `${Math.round(w)} W`);
+
+/** « 12 min », « 4 h 15 », « 2 j » : une durée lisible en français. */
+function frDuration(minutes) {
+  if (minutes == null || !isFinite(minutes) || minutes < 0) return "–";
+  const m = Math.round(minutes);
+  if (m < 60) return `${m} min`;
+  if (m < 48 * 60) {
+    const h = Math.floor(m / 60), r = m % 60;
+    return r ? `${h} h ${String(r).padStart(2, "0")}` : `${h} h`;
   }
+  return `${Math.round(m / 1440)} j`;
+}
+
+const dashState = { s: null, forecast: null, events: [], openServer: null };
+
+/** Ce que la batterie fait, en un mot : secteur, batterie ou batterie faible. */
+function heroModel(s) {
+  const th = { ...DEFAULT_THRESHOLDS, ...(s.thresholds || {}) };
+  const soc = s.soc_percent;
+  const status = String(s.status || "");
+  const onBattery = status.split(" ").includes("OB");
+  const low = status.split(" ").includes("LB") || (onBattery && soc != null && soc <= th.low_battery_percent);
+  const solar = s.solar_input_watts ?? 0;
+  const servers = s.servers || [];
+  const online = servers.filter(x => x.connected).length;
+  const flow = batteryFlow(s)?.watts ?? null;
+  let dischargeMin = s.remain_discharge_minutes;
+  if (dischargeMin == null && s.runtime_seconds > 0) dischargeMin = s.runtime_seconds / 60;
+  const toLow = dischargeMin != null && soc ? dischargeMin * Math.max(0, soc - th.low_battery_percent) / soc : null;
+  const toCut = dischargeMin != null && soc ? dischargeMin * Math.max(0, soc - th.trigger_soc_percent) / soc : null;
+  const total = servers.length;
+  if (soc == null) return { key: "idle", th, title: "En attente des premières mesures", text: "", tiles: [], online, total };
+
+  if (low) {
+    return {
+      key: "cr", th, online, total,
+      title: "Batterie faible",
+      text: `La batterie est à ${Math.round(soc)} %. Sous ${th.low_battery_percent} % les serveurs s'éteignent proprement` +
+        `, et la sortie AC est coupée à ${th.trigger_soc_percent} %.`,
+      tiles: [
+        ["Serveurs en ligne", String(online), total ? `/ ${total}` : "", total ? "encore connectés à NUT" : "aucun serveur déclaré"],
+        ["Sortie", String(Math.round(s.output_watts ?? s.ac_output_watts ?? 0)), "W", "ce que la batterie fournit"],
+        ["Solaire", String(Math.round(solar)), "W", solar > 0 ? "aide à tenir" : "pas de production", "sun"],
+        [`Avant ${th.trigger_soc_percent} %`, frDuration(toCut), "", "avant la coupure de l'AC"],
+      ],
+    };
+  }
+  if (onBattery) {
+    return {
+      key: "wa", th, online, total,
+      title: solar > 0 ? "Sur batterie et solaire" : "Sur batterie",
+      text: toLow != null
+        ? `Coupure secteur. Au rythme actuel, les serveurs s'éteindront dans environ ${frDuration(toLow)}, à ${th.low_battery_percent} %.`
+        : `Coupure secteur. Les serveurs s'éteindront à ${th.low_battery_percent} %.`,
+      tiles: [
+        ["Avant l'arrêt", frDuration(toLow), "", `arrêt des serveurs à ${th.low_battery_percent} %`],
+        ["Sortie", String(Math.round(s.output_watts ?? s.ac_output_watts ?? 0)), "W", "ce que la batterie fournit"],
+        ["Solaire", String(Math.round(solar)), "W", solar > 0 ? "réduit la décharge" : "pas de production", "sun"],
+        ["Batterie", flow == null ? "–" : `${flow < 0 ? "−" : "+"}${Math.abs(Math.round(flow))}`, "W", flow != null && flow < 0 ? "se vide" : "se charge"],
+      ],
+    };
+  }
+  const charging = (flow ?? 0) > 8;
+  const full = soc >= 99.5;
+  return {
+    key: "ok", th, online, total,
+    title: total ? "Sur secteur, tout est protégé" : "Sur secteur",
+    text: full
+      ? "La batterie est pleine." + (dischargeMin != null ? ` Si le courant coupe, elle tient environ ${frDuration(dischargeMin)}.` : "")
+      : charging && s.remain_charge_minutes != null
+        ? `La batterie sera pleine dans ${frDuration(s.remain_charge_minutes)}.`
+        : "Le secteur alimente la sortie.",
+    tiles: [
+      ["Recharge", full ? "Pleine" : (charging ? frDuration(s.remain_charge_minutes) : "–"), "", full ? "100 %" : "avant 100 %"],
+      ["Sortie", String(Math.round(s.output_watts ?? s.ac_output_watts ?? 0)), "W", total ? `${total} serveur${total > 1 ? "s" : ""} + le pont` : "branché sur la batterie"],
+      ["Solaire", String(Math.round(solar)), "W", solar > 0 ? "en production" : "pas de production", "sun"],
+      ["Sur batterie", frDuration(dischargeMin), "", "si coupure maintenant"],
+    ],
+  };
+}
+
+function renderHero(s, m) {
+  const hero = el("#hero");
+  hero.dataset.state = m.key;
+  const soc = s.soc_percent;
+  const pct = soc == null ? 0 : Math.max(0, Math.min(100, soc));
+  el("#heroLevel").style.height = `${pct}%`;
+  el("#heroSoc").textContent = soc == null ? "–" : String(Math.round(soc));
+  el("#heroTitle").textContent = m.title;
+  el("#heroText").textContent = m.text;
+  el("#heroCap").textContent = `${s.device_model || "EcoFlow"} · charge`;
+  for (const [id, v, label] of [["#tickLow", m.th.low_battery_percent, "arrêt"], ["#tickCut", m.th.trigger_soc_percent, "AC"]]) {
+    const t = el(id);
+    t.style.bottom = `${v}%`;
+    t.textContent = String(v);
+    t.title = `${label} à ${v} %`;
+  }
+}
+
+function renderTiles(m) {
+  el("#tiles").innerHTML = m.tiles.map(([k, v, u, d, cls]) =>
+    `<div class="tile${cls ? " " + cls : ""}"><span class="cap">${escapeHtml(k)}</span>` +
+    `<div><div class="v">${escapeHtml(v)}${u ? `<small>${escapeHtml(u)}</small>` : ""}</div>` +
+    `<div class="d">${escapeHtml(d)}</div></div></div>`).join("");
+}
+
+function row(name, value, tag, color) {
+  return `<div class="row" style="--c:${color}"><span class="dt"></span>` +
+    `<span class="nm">${escapeHtml(name)}</span><span class="vl">${escapeHtml(value)}</span>` +
+    `<span class="tg">${escapeHtml(tag)}</span></div>`;
+}
+
+function renderNow(s, m) {
+  const solar = s.solar_input_watts ?? 0;
+  const grid = s.ac_input_watts ?? 0;
+  const flow = batteryFlow(s)?.watts ?? null;
+  const usbW = (s.usb_output_watts ?? 0) + (s.usbc_output_watts ?? 0);
+  const servers = m.total ? `Serveurs (${m.online} en ligne)` : "Sortie AC";
+  const acOff = s.ac_output_on === false;
+  el("#nowRows").innerHTML =
+    `<div class="sub first">Entrées</div>` +
+    row("Solaire", watts(solar), solar > 0 ? "produit" : "nuit", solar > 0 ? "var(--sun)" : "var(--text-dim)") +
+    row("Réseau", watts(grid), grid > 0 ? "branché" : "coupé", grid > 0 ? "var(--c-acin)" : "var(--crit)") +
+    row("Batterie", flow == null ? "–" : watts(Math.abs(flow)),
+      flow == null ? "" : flow > 8 ? "se charge" : flow < -8 ? "se vide" : "stable",
+      flow != null && flow < -8 ? "var(--warn)" : "var(--signal)") +
+    `<div class="sub">Sorties</div>` +
+    row(servers, watts(s.ac_output_watts), acOff ? "coupée" : "en ligne", acOff ? "var(--crit)" : "var(--signal)") +
+    row("Pont (USB)", watts(usbW), s.usb_output_on === false ? "coupée" : "en ligne",
+      s.usb_output_on === false ? "var(--crit)" : "var(--signal)");
+  let text;
+  if (solar > 0 && grid <= 0) text = `<b>Le solaire</b> fournit ${watts(solar)}` +
+    (flow != null && flow < -8 ? `, la batterie complète avec ${watts(-flow)}.` : ".");
+  else if (grid > 0) text = "<b>Le réseau</b> alimente la sortie" + (flow != null && flow > 8 ? " et recharge la batterie." : ".");
+  else text = "<b>La batterie</b> alimente seule la sortie.";
+  el("#nowText").innerHTML = text;
+}
+
+function renderServers(s) {
+  const servers = s.servers || [];
+  const unknown = s.unknown_clients || [];
+  el("#srvEmpty").hidden = servers.length > 0 || unknown.length > 0;
+  const stop = (s.thresholds || DEFAULT_THRESHOLDS).low_battery_percent;
+  el("#srvList").innerHTML = servers.map((x, i) => `
+    <div class="srv" tabindex="0" role="button" data-i="${i}" aria-label="Détail de ${escapeHtml(x.name)}">
+      <span class="dt${x.connected ? "" : " off"}"></span>
+      <div><div class="n">${escapeHtml(x.name)}</div><div class="ip">${escapeHtml(x.host)}</div></div>
+      <span class="st${x.connected ? "" : " off"}">${x.connected ? "En ligne" : "Hors ligne"}</span>
+      <span class="chev">›</span></div>`).join("") +
+    unknown.map(ip => `<div class="unk"><span class="dt"></span>Client NUT inconnu : ` +
+      `<span class="mono">${escapeHtml(ip)}</span>` +
+      `<span class="muted">Déclarez-le dans <code>servers:</code> pour lui donner un nom.</span></div>`).join("");
+  dashState.stop = stop;
+  if (dashState.openServer != null) renderServerPanel();
+}
+
+function renderServerPanel() {
+  const s = dashState.s;
+  const x = (s?.servers || [])[dashState.openServer];
+  const panel = el("#srvPanel");
+  if (!x) { closeServerPanel(); return; }
+  const th = { ...DEFAULT_THRESHOLDS, ...(s.thresholds || {}) };
+  el("#srvPName").textContent = x.name;
+  el("#srvPState").textContent = x.connected ? "● Connecté à NUT" : "● Hors ligne";
+  el("#srvPState").className = "cap " + (x.connected ? "ok" : "crit");
+  const reprise = th.restore_on_recovery
+    ? `L'AC est rallumée au retour du secteur (batterie à ${th.recover_soc_percent} %). Le serveur redémarre seul si son BIOS est réglé sur « Restore on AC power loss ».`
+    : "À configurer (restore_on_recovery est désactivé).";
+  el("#srvPDl").innerHTML =
+    `<dt>Adresse</dt><dd class="mono">${escapeHtml(x.host)}</dd>` +
+    `<dt>S'éteint à</dt><dd>${th.low_battery_percent} %, avec les autres serveurs</dd>` +
+    `<dt>Reprise</dt><dd>${escapeHtml(reprise)}</dd>`;
+  panel.classList.add("open");
+  panel.setAttribute("aria-hidden", "false");
+}
+
+function closeServerPanel() {
+  dashState.openServer = null;
+  const panel = el("#srvPanel");
+  panel.classList.remove("open");
+  panel.setAttribute("aria-hidden", "true");
+}
+
+function renderScale(s, m) {
+  const th = m.th;
+  const soc = s.soc_percent;
+  const pos = (id, v, text, extra) => {
+    const n = el(id);
+    n.hidden = v == null;
+    if (v == null) return;
+    n.style.left = `${v}%`;
+    n.textContent = text;
+  };
+  pos("#mkCut", th.trigger_soc_percent, `${th.trigger_soc_percent} %`);
+  pos("#mkLow", th.low_battery_percent, `${th.low_battery_percent} %`);
+  pos("#mkBack", th.restore_on_recovery ? th.recover_soc_percent : null, `${th.recover_soc_percent} %`);
+  el("#scaleFill").style.width = `${soc ?? 0}%`;
+  const now = el("#scaleNow");
+  now.hidden = soc == null;
+  now.style.left = `${soc ?? 0}%`;
+  const autoCut = s.thresholds?.auto_shutdown_enabled !== false;
+  el("#scaleLegend").innerHTML =
+    `<div><b>${th.low_battery_percent} %</b>Les serveurs s'éteignent proprement, ensemble.</div>` +
+    `<div><b>${th.trigger_soc_percent} %</b>${autoCut
+      ? "Le pont coupe la sortie AC pour protéger la batterie."
+      : "Coupure de l'AC par le pont : désactivée dans les réglages."}</div>` +
+    (th.restore_on_recovery
+      ? `<div><b>${th.recover_soc_percent} %</b>Retour du secteur : AC rallumée, les serveurs redémarrent.</div>` : "");
+}
+
+/** Une sortie : l'interrupteur reflète l'état réellement rapporté par la batterie. */
+function setSwitch(id, on, text) {
+  const sw = el(id);
+  sw.setAttribute("aria-checked", String(on === true));
+  sw.classList.toggle("unknown", on == null);
+  const label = el(id.replace("#sw", "#st"));
+  if (label) label.textContent = text;
+}
+
+function renderOutputs(s, m) {
+  const ac = s.ac_output_watts;
+  setSwitch("#swAc", s.ac_output_on,
+    s.ac_output_on === false ? "Coupée" :
+      m.total ? `Alimente ${m.online} serveur${m.online > 1 ? "s" : ""} · ${watts(ac)}` : `En service · ${watts(ac)}`);
+  const usbW = (s.usb_output_watts ?? 0) + (s.usbc_output_watts ?? 0);
+  setSwitch("#swUsb", s.usb_output_on,
+    s.usb_output_on === false ? "Coupée" : s.usb_output_on == null
+      ? `État inconnu · ${watts(usbW)}` : `Alimente le pont · ${watts(usbW)}`);
+  const dc = s.dc_output_watts;
+  setSwitch("#swDc", s.dc_output_on,
+    s.dc_output_on === false ? "Coupée" : dc > 0 ? `En service · ${watts(dc)}` : "Rien de branché");
+
+  el("#eveCtl").hidden = s.eve_enabled !== true;
+  if (s.eve_enabled === true) {
+    const on = s.eve_on;
+    const node = el("#stEve");
+    const kind = on === true ? "on" : on === false ? "off" : "unknown";
+    node.className = "pstat " + (on === true ? "on" : "");
+    node.innerHTML = `<span class="led ${kind}"></span>${on === true ? "ON" : on === false ? "OFF" : "?"}`;
+  }
+  el("#sbCtl").hidden = s.switchbot_enabled !== true;
+}
+
+function renderStorm(s) {
+  const w = s.weather;
+  const banner = el("#stormBanner");
+  const active = w?.storm_active === true;
+  banner.hidden = !active;
+  if (active) {
+    const why = (w.reasons || []).join(" · ");
+    banner.textContent = "Mode intempéries : la batterie est chargée à " +
+      `${w.target_max_charge_percent ?? 100} % pour tenir une coupure.` + (why ? ` (${why})` : "");
+  }
+}
+
+function renderState(s) {
+  if (!s) return;
+  dashState.s = s;
+  if (s.device_model) {
+    const heading = el("#deviceModel");
+    if (heading && heading.textContent !== s.device_model) {
+      heading.textContent = s.device_model;
+      document.title = `${s.device_model} · Pont`;
+    }
+  }
+  const m = heroModel(s);
+  renderHero(s, m);
+  renderTiles(m);
+  renderNow(s, m);
+  renderServers(s);
+  renderScale(s, m);
+  renderOutputs(s, m);
+  renderStorm(s);
+  renderForecastText();
+  applyControlLock();
+  // Le journal change quand le statut change : on le recharge à ce moment.
+  if (dashState.lastStatus !== undefined && dashState.lastStatus !== s.status) loadLog(true);
+  dashState.lastStatus = s.status;
+}
+
+// -- Prévision solaire (rechargée au plus toutes les 30 min) --------------- //
+
+const FORECAST_EVERY_MS = 30 * MINUTE;
+const LOG_EVERY_MS = 30 * 1000;
+const DAY_NAMES = ["Aujourd'hui", "Demain", "Après-demain"];
+
+async function loadForecast(force = false) {
+  const now = Date.now();
+  if (!force && dashState.forecastAt && now - dashState.forecastAt < FORECAST_EVERY_MS) return;
+  dashState.forecastAt = now;
+  try {
+    dashState.forecast = await api("api/solar_forecast");
+    el("#forecastCard").hidden = false;
+  } catch (err) {
+    // 404 : météo désactivée, ou pont sans prévision. La carte disparaît, sans bruit.
+    if (err.status === 404) { dashState.forecast = null; el("#forecastCard").hidden = true; return; }
+    if (!dashState.forecast) el("#forecastCard").hidden = true;
+    return;
+  }
+  renderForecast();
+}
+
+function renderForecast() {
+  const f = dashState.forecast;
+  if (!f) return;
+  const days = (f.days || []).slice(0, 3);
+  el("#fcDays").innerHTML = days.map((d, i) => {
+    const value = d.pv_kwh != null ? `${FR.format(d.pv_kwh)}<small> kWh</small>`
+      : d.sun_hours != null ? `${FR.format(d.sun_hours)}<small> h de soleil</small>` : "–";
+    const note = d.pv_kwh != null && d.sun_hours != null ? `${FR.format(d.sun_hours)} h de soleil` : "";
+    return `<div class="day"><span class="cap">${DAY_NAMES[i] ?? escapeHtml(d.date)}</span>` +
+      `<div class="v">${value}</div><span class="d">${escapeHtml(note)}</span></div>`;
+  }).join("");
+
+  const hours = (f.hours || []).filter(h => h.pv_w != null);
+  const hrs = el("#fcHours");
+  hrs.hidden = hours.length === 0;
+  const peak = Math.max(1, ...hours.map(h => h.pv_w));
+  const cells = [];
+  let night = 0;
+  const flush = () => { if (night) { cells.push(`<div class="h night"><span class="w">—</span><span class="bar"></span><span class="t">nuit</span></div>`); night = 0; } };
+  for (const h of hours) {
+    if (h.pv_w <= 0) { night++; continue; }
+    flush();
+    const d = new Date(h.t * 1000);
+    const label = `${d.getHours()} h`;
+    const first = d.getHours() <= 8 || cells.length === 0;
+    cells.push(`<div class="h${first ? " dv" : ""}"><span class="w">${h.pv_w}</span>` +
+      `<span class="bar"><i style="height:${Math.max(4, Math.round(h.pv_w / peak * 100))}%"></i></span>` +
+      `<span class="t">${label}</span></div>`);
+  }
+  flush();
+  hrs.innerHTML = `<div class="hrs-in" title="Production estimée, en watts">${cells.join("")}</div>`;
+  renderForecastText();
+}
+
+function renderForecastText() {
+  const f = dashState.forecast, s = dashState.s;
+  const node = el("#fcText");
+  if (!f || !node) return;
+  const tomorrow = (f.days || [])[1];
+  const onBattery = String(s?.status || "").split(" ").includes("OB");
+  if (!tomorrow || (tomorrow.pv_kwh == null && tomorrow.sun_hours == null)) { node.hidden = true; return; }
+  node.hidden = false;
+  const amount = tomorrow.pv_kwh != null
+    ? `environ ${FR.format(tomorrow.pv_kwh)} kWh` : `${FR.format(tomorrow.sun_hours)} h de soleil`;
+  node.innerHTML = `<b>Demain : ${escapeHtml(amount)}.</b> ` + (onBattery
+    ? "Sans retour du secteur, le soleil aidera à recharger la batterie."
+    : "Le soleil rechargera la batterie en partie, sans solliciter le secteur.");
+}
+
+// -- Journal des événements ------------------------------------------------- //
+
+async function loadLog(force = false) {
+  const now = Date.now();
+  if (!force && dashState.logAt && now - dashState.logAt < LOG_EVERY_MS) return;
+  dashState.logAt = now;
+  try {
+    dashState.events = (await api("api/log?limit=8")).events || [];
+  } catch (err) {
+    if (err.status === 404) dashState.events = [];
+    else return;
+  }
+  renderLog();
+}
+
+function renderLog() {
+  const events = dashState.events;
+  el("#evEmpty").hidden = events.length > 0;
+  const today = new Date().toDateString();
+  el("#evList").innerHTML = events.map(e => {
+    const d = new Date(e.ts * 1000);
+    const when = d.toDateString() === today
+      ? d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })
+      : d.toLocaleDateString("fr-FR", { day: "numeric", month: "short" });
+    return `<div class="ev"><time>${escapeHtml(when)}</time><em>${escapeHtml(e.kind)}</em>` +
+      `<span>${escapeHtml(e.text)}</span></div>`;
+  }).join("");
+}
+
+// -- Coupures confirmées ----------------------------------------------------- //
+
+/** Dialogue de confirmation : liste ce qui va perdre le courant, case à cocher obligatoire. */
+function askCut(output) {
+  const s = dashState.s || {};
+  const dialog = el("#cutDialog");
+  let title, lead, items, ack, confirm;
+  if (output === "ac") {
+    const online = (s.servers || []).filter(x => x.connected).map(x => x.name);
+    title = "Couper la sortie AC ?";
+    lead = online.length
+      ? "Ces serveurs perdent le courant immédiatement, sans arrêt propre :"
+      : "Tout ce qui est branché sur la sortie AC perd le courant immédiatement.";
+    items = online;
+    ack = "J'ai compris, ils vont s'éteindre brutalement";
+    confirm = "Couper l'AC";
+  } else {
+    title = "Couper la sortie USB ?";
+    lead = "Si le pont est alimenté par cette sortie USB, il s'arrête avec elle :";
+    items = ["Le pont (cette page et NUT s'arrêtent)"];
+    ack = "J'ai compris, le pont va s'arrêter";
+    confirm = "Couper l'USB";
+  }
+  el("#cutTitle").textContent = title;
+  el("#cutLead").textContent = lead;
+  el("#cutList").innerHTML = items.map(n => `<li>${escapeHtml(n)}</li>`).join("");
+  el("#cutAckText").textContent = ack;
+  el("#cutOk").textContent = confirm;
+  el("#cutAck").checked = false;
+  el("#cutOk").disabled = true;
+  dialog.dataset.output = output;
+  if (dialog.showModal) dialog.showModal(); else dialog.setAttribute("open", "");
+}
+
+function onSwitchClick(e) {
+  const sw = e.target.closest("[data-sw]");
+  if (!sw || sw.disabled) return;
+  const output = sw.dataset.out;
+  const isOn = sw.getAttribute("aria-checked") === "true";
+  if (!isOn) { control(output, true); return; }
+  if (output === "ac" || output === "usb") askCut(output);
+  else control(output, false);
+}
+
+async function control(output, enabled) {
   try {
     const d = await api("api/control", { method: "POST", body: { output, enabled } });
     toast(d.message || "ok", "ok");
@@ -357,12 +553,46 @@ async function control(output, enabled) {
 }
 
 export const dashboard = {
-  needs: ["state", "auto"],
+  needs: ["state"],
   mount() {
     this._offState = stateStore.subscribe(renderState);
-    this._offAuto = autoStore.subscribe(renderAuto);
+    const on = (target, type, fn) => { target.addEventListener(type, fn); (this._off ||= []).push(() => target.removeEventListener(type, fn)); };
+    on(el("#swAc").closest(".card"), "click", onSwitchClick);
+    on(el("#cutAck"), "change", e => { el("#cutOk").disabled = !e.target.checked; });
+    on(el("#cutDialog"), "close", () => {
+      const d = el("#cutDialog");
+      if (d.returnValue === "ok" && el("#cutAck").checked) control(d.dataset.output, false);
+      d.returnValue = "";
+    });
+    const openFrom = e => {
+      const r = e.target.closest(".srv");
+      if (!r) return;
+      if (e.type === "keydown" && e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault();
+      dashState.openServer = Number(r.dataset.i);
+      renderServerPanel();
+    };
+    on(el("#srvList"), "click", openFrom);
+    on(el("#srvList"), "keydown", openFrom);
+    on(el("#srvPanelClose"), "click", closeServerPanel);
+    // La prévision (30 min) et le journal (30 s) se rechargent à part, sans
+    // nouveau polling rapide : l'état, lui, arrive par SSE.
+    loadForecast(true);
+    loadLog(true);
+    this._timer = setInterval(() => {
+      if (document.hidden) return;
+      loadLog();
+      loadForecast();
+    }, LOG_EVERY_MS);
   },
-  unmount() { this._offState?.(); this._offAuto?.(); },
+  unmount() {
+    this._offState?.();
+    clearInterval(this._timer);
+    for (const off of this._off || []) off();
+    this._off = [];
+    dashState.lastStatus = undefined;
+    closeServerPanel();
+  },
 };
 
 // ---------------------------------------------------------------------- //
