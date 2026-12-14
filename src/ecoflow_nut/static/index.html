@@ -98,6 +98,8 @@
     <section class="card" data-block="forecast" id="forecastCard" hidden>
       <h2 class="lbl sun">Soleil prévu</h2>
       <p class="storm" id="stormBanner" hidden></p>
+      <p class="readout" id="fcOff" hidden>Prévision désactivée. Pour l'afficher, ajoutez dans la config du pont
+        <code>weather.enabled: true</code> et <code>weather.solar_kwp</code> (la puissance crête de vos panneaux, en kWc).</p>
       <div class="days" id="fcDays"></div>
       <div class="hrs" id="fcHours"></div>
       <p class="readout sun" id="fcText"></p>

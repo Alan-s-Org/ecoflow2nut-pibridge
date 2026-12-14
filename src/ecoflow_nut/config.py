@@ -77,6 +77,12 @@ class NutConfig:
     # (LIST CLIENT). Only read by the dashboard's "protected servers" card.
     upsd_port: int = 4141
     battery_runtime_low_seconds: int = 300
+    # Shut the servers down on remaining runtime rather than charge: when set,
+    # ``OB LB`` is raised once the runtime left stays at or below this many
+    # seconds for ``shutdown_runtime_confirm_seconds`` (a load spike alone must
+    # not trip it). The SoC threshold below still applies as a floor.
+    shutdown_runtime_seconds: int | None = None
+    shutdown_runtime_confirm_seconds: int = 60
     battery_type: str = "LiFePO4"
     battery_voltage_nominal: float = 51.2
     input_transfer_low: int = 200

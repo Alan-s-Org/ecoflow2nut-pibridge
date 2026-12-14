@@ -135,6 +135,21 @@ function frDuration(minutes) {
 const dashState = { s: null, forecast: null, events: [], openServer: null };
 
 /** Ce que la batterie fait, en un mot : secteur, batterie ou batterie faible. */
+/**
+ * Tuile solaire : la récolte du jour (kWh et part solaire de l'énergie entrée)
+ * quand le pont garde un historique, sinon la puissance du moment.
+ */
+function solarTile(solar, producing) {
+  const t = dashState.today;
+  if (t && t.solar_reported) {
+    const share = t.solar_share == null ? null : Math.round(t.solar_share * 100);
+    return ["Solaire aujourd'hui", FR.format(Math.round((t.solar_kwh ?? 0) * 10) / 10), "kWh",
+      (share == null ? "" : `${share} % solaire · ${100 - share} % réseau`) +
+        (solar > 0 ? ` · ${Math.round(solar)} W maintenant` : ""), "sun", share];
+  }
+  return ["Solaire", String(Math.round(solar)), "W", solar > 0 ? producing : "pas de production", "sun"];
+}
+
 function heroModel(s) {
   const th = { ...DEFAULT_THRESHOLDS, ...(s.thresholds || {}) };
   const soc = s.soc_percent;
@@ -147,7 +162,15 @@ function heroModel(s) {
   const flow = batteryFlow(s)?.watts ?? null;
   let dischargeMin = s.remain_discharge_minutes;
   if (dischargeMin == null && s.runtime_seconds > 0) dischargeMin = s.runtime_seconds / 60;
-  const toLow = dischargeMin != null && soc ? dischargeMin * Math.max(0, soc - th.low_battery_percent) / soc : null;
+  const runtimeStop = th.shutdown_runtime_seconds ? th.shutdown_runtime_seconds / 60 : null;
+  let toLow = dischargeMin != null && soc ? dischargeMin * Math.max(0, soc - th.low_battery_percent) / soc : null;
+  // Arrêt sur l'autonomie : il a lieu quand il reste runtimeStop minutes, ou au
+  // plancher en %, selon ce qui arrive en premier.
+  if (runtimeStop != null && dischargeMin != null) {
+    const byRuntime = Math.max(0, dischargeMin - runtimeStop);
+    toLow = toLow == null ? byRuntime : Math.min(toLow, byRuntime);
+  }
+  const stopWhen = runtimeStop != null ? `quand il restera ${frDuration(runtimeStop)} d'autonomie` : `à ${th.low_battery_percent} %`;
   const toCut = dischargeMin != null && soc ? dischargeMin * Math.max(0, soc - th.trigger_soc_percent) / soc : null;
   const total = servers.length;
   if (soc == null) return { key: "idle", th, title: "En attente des premières mesures", text: "", tiles: [], online, total };
@@ -161,7 +184,7 @@ function heroModel(s) {
       tiles: [
         ["Serveurs en ligne", String(online), total ? `/ ${total}` : "", total ? "encore connectés à NUT" : "aucun serveur déclaré"],
         ["Sortie", String(Math.round(s.output_watts ?? s.ac_output_watts ?? 0)), "W", "ce que la batterie fournit"],
-        ["Solaire", String(Math.round(solar)), "W", solar > 0 ? "aide à tenir" : "pas de production", "sun"],
+        solarTile(solar, "aide à tenir"),
         [`Avant ${th.trigger_soc_percent} %`, frDuration(toCut), "", "avant la coupure de l'AC"],
       ],
     };
@@ -171,12 +194,12 @@ function heroModel(s) {
       key: "wa", th, online, total,
       title: solar > 0 ? "Sur batterie et solaire" : "Sur batterie",
       text: toLow != null
-        ? `Coupure secteur. Au rythme actuel, les serveurs s'éteindront dans environ ${frDuration(toLow)}, à ${th.low_battery_percent} %.`
-        : `Coupure secteur. Les serveurs s'éteindront à ${th.low_battery_percent} %.`,
+        ? `Coupure secteur. Au rythme actuel, les serveurs s'éteindront dans environ ${frDuration(toLow)}, ${stopWhen}.`
+        : `Coupure secteur. Les serveurs s'éteindront ${stopWhen}.`,
       tiles: [
-        ["Avant l'arrêt", frDuration(toLow), "", `arrêt des serveurs à ${th.low_battery_percent} %`],
+        ["Avant l'arrêt", frDuration(toLow), "", `arrêt des serveurs ${stopWhen}`],
         ["Sortie", String(Math.round(s.output_watts ?? s.ac_output_watts ?? 0)), "W", "ce que la batterie fournit"],
-        ["Solaire", String(Math.round(solar)), "W", solar > 0 ? "réduit la décharge" : "pas de production", "sun"],
+        solarTile(solar, "réduit la décharge"),
         ["Batterie", flow == null ? "–" : `${flow < 0 ? "−" : "+"}${Math.abs(Math.round(flow))}`, "W", flow != null && flow < 0 ? "se vide" : "se charge"],
       ],
     };
@@ -196,7 +219,7 @@ function heroModel(s) {
         : charging ? ["Recharge", frDuration(s.remain_charge_minutes), "", "avant 100 %"]
         : ["Batterie", "Stable", "", "ni charge ni décharge"],
       ["Sortie", String(Math.round(s.output_watts ?? s.ac_output_watts ?? 0)), "W", total ? `${total} serveur${total > 1 ? "s" : ""} + le pont` : "branché sur la batterie"],
-      ["Solaire", String(Math.round(solar)), "W", solar > 0 ? "en production" : "pas de production", "sun"],
+      solarTile(solar, "en production"),
       ["Sur batterie", frDuration(dischargeMin), "", "si coupure maintenant"],
     ],
   };
@@ -222,9 +245,10 @@ function renderHero(s, m) {
 }
 
 function renderTiles(m) {
-  el("#tiles").innerHTML = m.tiles.map(([k, v, u, d, cls]) =>
+  el("#tiles").innerHTML = m.tiles.map(([k, v, u, d, cls, share]) =>
     `<div class="tile${cls ? " " + cls : ""}"><span class="cap">${escapeHtml(k)}</span>` +
     `<div><div class="v">${escapeHtml(v)}${u ? `<small>${escapeHtml(u)}</small>` : ""}</div>` +
+    (share != null ? `<div class="mix" role="img" aria-label="${share} % solaire"><i style="width:${share}%"></i></div>` : "") +
     `<div class="d">${escapeHtml(d)}</div></div></div>`).join("");
 }
 
@@ -250,8 +274,9 @@ function renderNow(s, m) {
       flow != null && flow < -8 ? "var(--warn)" : "var(--signal)") +
     `<div class="sub">Sorties</div>` +
     row(servers, watts(s.ac_output_watts), acOff ? "coupée" : "en ligne", acOff ? "var(--crit)" : "var(--signal)") +
-    row("Pont (USB)", watts(usbW), s.usb_output_on === false ? "coupée" : "en ligne",
-      s.usb_output_on === false ? "var(--crit)" : "var(--signal)");
+    row("Pont (USB)", watts(usbW),
+      s.usb_output_on === false ? "coupée" : s.usb_output_on == null ? "inconnu" : "en ligne",
+      s.usb_output_on === false ? "var(--crit)" : s.usb_output_on == null ? "var(--text-dim)" : "var(--signal)");
   let text;
   if (solar > 0 && grid <= 0) text = `<b>Le solaire</b> fournit ${watts(solar)}` +
     (flow != null && flow < -8 ? `, la batterie complète avec ${watts(-flow)}.` : ".");
@@ -321,11 +346,16 @@ function renderScale(s, m) {
     if (v == null) return;
     n.style.left = `${v}%`;
     n.textContent = text;
+    // Près du bord gauche, le libellé part vers la droite au lieu de déborder.
+    n.classList.toggle("edge", v < 15);
+    // Près du bord droit, il part vers la gauche.
+    n.classList.toggle("edge-r", v > 75);
   };
   const same = Math.abs(th.trigger_soc_percent - th.low_battery_percent) < 1;
   pos("#mkCut", same ? null : th.trigger_soc_percent, `${th.trigger_soc_percent} % · AC coupée`);
   pos("#mkLow", th.low_battery_percent,
-    same ? `${th.low_battery_percent} % · arrêt + AC coupée` : `${th.low_battery_percent} % · arrêt serveurs`);
+    th.shutdown_runtime_seconds ? `${th.low_battery_percent} % · plancher` :
+      same ? `${th.low_battery_percent} % · arrêt + AC coupée` : `${th.low_battery_percent} % · arrêt serveurs`);
   pos("#mkBack", th.restore_on_recovery ? th.recover_soc_percent : null, `${th.recover_soc_percent} % · reprise`);
   el("#scaleFill").style.width = `${soc ?? 0}%`;
   const now = el("#scaleNow");
@@ -333,15 +363,20 @@ function renderScale(s, m) {
   now.style.left = `${soc ?? 0}%`;
   const autoCut = s.thresholds?.auto_shutdown_enabled !== false;
   const items = [
-    [th.low_battery_percent, 0, "Les serveurs s'éteignent proprement, ensemble."],
+    [th.low_battery_percent, 0, th.shutdown_runtime_seconds
+      ? `Plancher : les serveurs s'éteignent au plus tard ici.`
+      : "Les serveurs s'éteignent proprement, ensemble."],
     [th.trigger_soc_percent, 1, autoCut
-      ? "Le pont coupe la sortie AC pour protéger la batterie."
+      ? (th.min_load_watts != null ? "Filet de sécurité : le pont coupe la sortie AC." : "Le pont coupe la sortie AC pour protéger la batterie.")
       : "Coupure de l'AC par le pont : désactivée dans les réglages."],
   ];
   if (th.restore_on_recovery) items.push([th.recover_soc_percent, 2, "Retour du secteur : AC rallumée, les serveurs redémarrent."]);
   // Du plus haut au plus bas : l'ordre dans lequel la batterie les franchit en se vidant.
   items.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
-  el("#scaleLegend").innerHTML = items.map(([v, , t]) => `<div><b>${v} %</b>${t}</div>`).join("");
+  const rules = [];
+  if (th.shutdown_runtime_seconds) rules.push(`<div><b>${escapeHtml(frDuration(th.shutdown_runtime_seconds / 60))}</b>Les serveurs s'éteignent proprement, ensemble, quand il reste cette autonomie.</div>`);
+  if (autoCut && th.min_load_watts != null) rules.push(`<div><b>&lt; ${th.min_load_watts} W</b>Serveurs éteints : le pont coupe la sortie AC.</div>`);
+  el("#scaleLegend").innerHTML = rules.join("") + items.map(([v, , t]) => `<div><b>${v} %</b>${t}</div>`).join("");
 }
 
 /** Une sortie : l'interrupteur reflète l'état réellement rapporté par la batterie. */
@@ -414,6 +449,28 @@ function renderState(s) {
   dashState.lastStatus = s.status;
 }
 
+// -- Récolte solaire du jour (rechargée au plus toutes les 5 min) ----------- //
+
+const TODAY_EVERY_MS = 5 * MINUTE;
+
+async function loadToday(force = false) {
+  const now = Date.now();
+  if (!force && dashState.todayAt && now - dashState.todayAt < TODAY_EVERY_MS) return;
+  dashState.todayAt = now;
+  const midnight = new Date();
+  midnight.setHours(0, 0, 0, 0);
+  try {
+    const d = await api("api/energy?" + new URLSearchParams({
+      since: Math.floor(midnight.getTime() / 1000),
+      until: Math.ceil(now / 1000),
+    }));
+    dashState.today = d && d.enabled !== false ? d : null;
+  } catch {
+    return;
+  }
+  if (dashState.s) renderState(dashState.s);
+}
+
 // -- Prévision solaire (rechargée au plus toutes les 30 min) --------------- //
 
 const FORECAST_EVERY_MS = 30 * MINUTE;
@@ -427,9 +484,18 @@ async function loadForecast(force = false) {
   try {
     dashState.forecast = await api("api/solar_forecast");
     el("#forecastCard").hidden = false;
+    el("#fcOff").hidden = true;
   } catch (err) {
-    // 404 : météo désactivée, ou pont sans prévision. La carte disparaît, sans bruit.
-    if (err.status === 404) { dashState.forecast = null; el("#forecastCard").hidden = true; return; }
+    // 404 : météo désactivée dans la config. La carte reste, avec la marche à suivre,
+    // pour qu'on sache que la prévision existe et comment l'allumer.
+    if (err.status === 404) {
+      dashState.forecast = null;
+      el("#forecastCard").hidden = false;
+      el("#fcOff").hidden = false;
+      for (const id of ["#fcDays", "#fcHours", "#fcText"]) el(id).innerHTML = "";
+      el("#fcText").hidden = true;
+      return;
+    }
     if (!dashState.forecast) el("#forecastCard").hidden = true;
     return;
   }
@@ -614,10 +680,12 @@ export const dashboard = {
     // nouveau polling rapide : l'état, lui, arrive par SSE.
     loadForecast(true);
     loadLog(true);
+    loadToday(true);
     this._timer = setInterval(() => {
       if (document.hidden) return;
       loadLog();
       loadForecast();
+      loadToday();
     }, LOG_EVERY_MS);
   },
   unmount() {

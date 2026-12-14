@@ -30,11 +30,13 @@ _RUNTIME_IDLE_SECONDS = 99999
 _INVERTER_EFFICIENCY = 0.9
 
 
-def derive_status(state: DeviceState, nut: NutConfig) -> str:
+def derive_status(state: DeviceState, nut: NutConfig, runtime_low: bool = False) -> str:
     """Derive ``ups.status`` from telemetry.
 
     * On line (``OL``) when the mains are present at the AC input.
-    * On battery + low (``OB LB``) when SoC drops below the low threshold.
+    * On battery + low (``OB LB``) when SoC drops below the low threshold, or
+      when ``runtime_low`` says the runtime left has fallen to the configured
+      shutdown runtime (see :class:`RuntimeLowLatch`).
     * Otherwise on battery (``OB``).
 
     "Mains present" is read from whichever evidence the model gives us. Measured
@@ -59,7 +61,7 @@ def derive_status(state: DeviceState, nut: NutConfig) -> str:
 
     if ac_present:
         return STATUS_ONLINE
-    if soc < nut.thresholds.low_battery_percent:
+    if soc < nut.thresholds.low_battery_percent or runtime_low:
         return f"{STATUS_ON_BATTERY} {STATUS_LOW_BATTERY}"
     return STATUS_ON_BATTERY
 
@@ -74,10 +76,61 @@ def estimate_runtime_seconds(state: DeviceState, nut: NutConfig) -> int:
     return _RUNTIME_IDLE_SECONDS
 
 
-def build_variables(state: DeviceState, nut: NutConfig) -> dict[str, str]:
+def runtime_for_shutdown(state: DeviceState, nut: NutConfig) -> int:
+    """Runtime left, in seconds, for the shutdown decision.
+
+    The device's own discharge estimate is preferred: it knows the pack's real
+    capacity and its inverter losses. The bridge's estimate (configured
+    capacity over AC output) covers models or moments that report none.
+    """
+    minutes = state.remain_discharge_minutes
+    if minutes is not None and minutes > 0:
+        return int(minutes * 60)
+    return estimate_runtime_seconds(state, nut)
+
+
+class RuntimeLowLatch:
+    """Decides when the runtime left is low enough to shut the servers down.
+
+    Runtime swings with the load, so one reading under the threshold is not
+    enough: it must stay there for ``shutdown_runtime_confirm_seconds``. Once
+    raised it holds until the mains return -- upsmon has already started the
+    shutdown, and a flapping ``LB`` would only confuse clients.
+    """
+
+    def __init__(self, nut: NutConfig) -> None:
+        self._nut = nut
+        self._below_since: float | None = None
+        self._latched = False
+
+    @property
+    def latched(self) -> bool:
+        return self._latched
+
+    def update(self, state: DeviceState, on_battery: bool, now: float) -> bool:
+        threshold = self._nut.shutdown_runtime_seconds
+        if threshold is None or not on_battery:
+            self._below_since = None
+            self._latched = False
+            return False
+        if self._latched:
+            return True
+        if runtime_for_shutdown(state, self._nut) <= threshold:
+            if self._below_since is None:
+                self._below_since = now
+            if now - self._below_since >= self._nut.shutdown_runtime_confirm_seconds:
+                self._latched = True
+        else:
+            self._below_since = None
+        return self._latched
+
+
+def build_variables(
+    state: DeviceState, nut: NutConfig, runtime_low: bool = False
+) -> dict[str, str]:
     """Build the full ordered NUT variable mapping for the current state."""
     static = nut.static_values
-    status = derive_status(state, nut)
+    status = derive_status(state, nut, runtime_low)
     runtime = estimate_runtime_seconds(state, nut)
     load_watts = int(state.ac_output_watts or 0)
     # NUT defines ups.load as load percent of capacity, not watts. Derive it
@@ -105,7 +158,9 @@ def build_variables(state: DeviceState, nut: NutConfig) -> dict[str, str]:
         "battery.charge.low": str(nut.thresholds.low_battery_percent),
         "battery.charge.warning": str(nut.battery_warning_percent),
         "battery.runtime": str(runtime),
-        "battery.runtime.low": str(nut.battery_runtime_low_seconds),
+        "battery.runtime.low": str(
+            nut.shutdown_runtime_seconds or nut.battery_runtime_low_seconds
+        ),
         "battery.type": nut.battery_type,
         "battery.voltage.nominal": _fmt(nut.battery_voltage_nominal),
         # Report the measured mains voltage when the model provides it, so
@@ -146,6 +201,7 @@ class NutWriter:
         self._config = config
         self._path = Path(config.dev_file_path)
         self._last_content: str | None = None
+        self.runtime_low = False
         self._last_write_monotonic = 0.0
 
     @property
@@ -153,8 +209,12 @@ class NutWriter:
         return self._path
 
     def write(self, state: DeviceState) -> dict[str, str]:
-        """Render the current state and atomically replace the ``.dev`` file."""
-        variables = build_variables(state, self._config)
+        """Render the current state and atomically replace the ``.dev`` file.
+
+        ``runtime_low`` (set by the daemon from its :class:`RuntimeLowLatch`)
+        raises ``OB LB`` on the runtime left as well as on charge.
+        """
+        variables = build_variables(state, self._config, self.runtime_low)
         content = render(variables)
         now = time.monotonic()
         if (

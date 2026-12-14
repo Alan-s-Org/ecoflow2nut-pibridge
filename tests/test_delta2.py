@@ -156,16 +156,34 @@ def test_pd_heartbeat_reports_the_12v_dc_port():
     Without these the dashboard's DC tile never leaves "?", so pressing its
     On/Off buttons gives no feedback that anything happened.
     """
-    payload = rawstruct.pack(delta2.PD_DELTA2_MAX, {"dc_out_state": 1, "car_watts": 84})
+    payload = rawstruct.pack(delta2.PD_DELTA2_MAX, {"car_state": 1, "car_watts": 84})
     state = DeviceState()
     assert delta2.DELTA2_MAX.handle_packet(state, _frame(0x02, 0x02, payload))
     assert state.dc_output_on is True
     assert state.dc_output_watts == pytest.approx(84)
 
-    off = rawstruct.pack(delta2.PD_DELTA2_MAX, {"dc_out_state": 0, "car_watts": 0})
+    off = rawstruct.pack(delta2.PD_DELTA2_MAX, {"car_state": 0, "car_watts": 0})
     assert delta2.DELTA2_MAX.handle_packet(state, _frame(0x02, 0x02, off))
     assert state.dc_output_on is False
     assert state.dc_output_watts == pytest.approx(0)
+
+
+def test_dc_out_state_is_the_usb_switch_not_the_12v_port():
+    """``dc_out_state`` names the USB block's switch on this generation.
+
+    Read as the 12V switch, the USB state stayed unknown on the dashboard and the
+    12V showed "on" whenever USB was. The two must move independently.
+    """
+    state = DeviceState()
+    usb_on = rawstruct.pack(delta2.PD_DELTA2_MAX, {"dc_out_state": 1, "car_state": 0})
+    assert delta2.DELTA2_MAX.handle_packet(state, _frame(0x02, 0x02, usb_on))
+    assert state.usb_output_on is True
+    assert state.dc_output_on is False
+
+    usb_off = rawstruct.pack(delta2.PD_DELTA2_MAX, {"dc_out_state": 0, "car_state": 1})
+    assert delta2.DELTA2_MAX.handle_packet(state, _frame(0x02, 0x02, usb_off))
+    assert state.usb_output_on is False
+    assert state.dc_output_on is True
 
 
 def test_a_partial_pd_frame_does_not_zero_an_unmentioned_usb_port():

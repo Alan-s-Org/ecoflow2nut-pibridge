@@ -540,7 +540,11 @@ def _merge_pd_ports(state: DeviceState, pd: dict[str, Any]) -> None:
     say, the second USB-C port, which is the one most people reach for.
 
     The 12V DC port is EcoFlow's "car" port throughout this protocol, so its
-    switch and its draw arrive under those names.
+    switch and its draw arrive under those names. ``dc_out_state`` is *not* the
+    12V port: despite its name it is the USB ports' switch (EcoFlow calls the
+    USB block "DC out" on this generation; rabits/ha-ef-ble reads it as
+    ``usb_ports`` and ``car_state`` as the 12V port). Mapping it to the 12V
+    switch left the USB state unknown and showed the 12V as on whenever USB was.
     """
     for field, attr in (
         ("usb1_watt", "usb_a1_watts"),
@@ -556,8 +560,10 @@ def _merge_pd_ports(state: DeviceState, pd: dict[str, Any]) -> None:
 
     if (v := pd.get("car_watts")) is not None:
         state.dc_output_watts = float(v)
-    if (v := pd.get("dc_out_state")) is not None:
+    if (v := pd.get("car_state")) is not None:
         state.dc_output_on = bool(v)
+    if (v := pd.get("dc_out_state")) is not None:
+        state.usb_output_on = bool(v)
 
 
 # Heartbeat field -> (setting key, converter), per subsystem.
