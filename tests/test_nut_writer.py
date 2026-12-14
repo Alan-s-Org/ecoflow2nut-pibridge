@@ -187,3 +187,72 @@ def test_writer_recreates_a_deleted_file(tmp_path, nut):
     (tmp_path / "ecoflow.dev").unlink()
     writer.write(state)
     assert (tmp_path / "ecoflow.dev").exists()
+
+
+# -- Arrêt sur l'autonomie restante ------------------------------------------ #
+
+
+def _on_battery(soc: float, minutes: int | None, watts: float = 250.0) -> DeviceState:
+    return DeviceState(
+        soc_percent=soc,
+        ac_input_watts=0.0,
+        ac_output_watts=watts,
+        remain_discharge_minutes=minutes,
+    )
+
+
+def test_runtime_low_raises_lb_only_after_confirmation() -> None:
+    from ecoflow_nut.nut_writer import RuntimeLowLatch
+
+    nut = NutConfig(shutdown_runtime_seconds=1800, shutdown_runtime_confirm_seconds=60)
+    latch = RuntimeLowLatch(nut)
+    state = _on_battery(soc=40, minutes=29)
+    assert latch.update(state, on_battery=True, now=0.0) is False
+    assert latch.update(state, on_battery=True, now=59.0) is False
+    assert latch.update(state, on_battery=True, now=60.0) is True
+    assert derive_status(state, nut, runtime_low=True) == "OB LB"
+
+
+def test_a_load_spike_does_not_trip_runtime_low() -> None:
+    from ecoflow_nut.nut_writer import RuntimeLowLatch
+
+    nut = NutConfig(shutdown_runtime_seconds=1800, shutdown_runtime_confirm_seconds=60)
+    latch = RuntimeLowLatch(nut)
+    assert latch.update(_on_battery(40, 25), True, 0.0) is False
+    assert latch.update(_on_battery(40, 90), True, 30.0) is False  # pic fini
+    assert latch.update(_on_battery(40, 25), True, 70.0) is False  # repart de zéro
+    assert latch.update(_on_battery(40, 25), True, 130.0) is True
+
+
+def test_runtime_low_holds_on_battery_and_clears_on_mains() -> None:
+    from ecoflow_nut.nut_writer import RuntimeLowLatch
+
+    nut = NutConfig(shutdown_runtime_seconds=1800, shutdown_runtime_confirm_seconds=0)
+    latch = RuntimeLowLatch(nut)
+    assert latch.update(_on_battery(40, 20), True, 0.0) is True
+    # Serveurs éteints : la charge chute, l'autonomie remonte, LB reste.
+    assert latch.update(_on_battery(40, 600, watts=3.0), True, 10.0) is True
+    assert latch.update(_on_battery(40, 600), False, 20.0) is False
+
+
+def test_runtime_low_off_by_default() -> None:
+    from ecoflow_nut.nut_writer import RuntimeLowLatch
+
+    latch = RuntimeLowLatch(NutConfig())
+    assert latch.update(_on_battery(40, 1), True, 0.0) is False
+
+
+def test_runtime_falls_back_to_estimate_without_device_figure() -> None:
+    from ecoflow_nut.nut_writer import runtime_for_shutdown
+
+    nut = NutConfig(battery_capacity_wh=2048)
+    # 50 % de 2048 Wh, 90 % de rendement, 250 W : environ 3 h 41.
+    assert runtime_for_shutdown(_on_battery(50, None), nut) == int(
+        1024 * 0.9 / 250 * 3600
+    )
+    assert runtime_for_shutdown(_on_battery(50, 42), nut) == 42 * 60
+
+
+def test_runtime_low_reported_as_battery_runtime_low() -> None:
+    nut = NutConfig(shutdown_runtime_seconds=1800)
+    assert build_variables(_on_battery(50, 100), nut)["battery.runtime.low"] == "1800"

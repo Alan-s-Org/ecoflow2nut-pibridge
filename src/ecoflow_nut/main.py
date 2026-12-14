@@ -25,7 +25,7 @@ from .devices import OUTPUT_KINDS, DeviceDriver
 from .eve_outlet import EveOutlet
 from .event_log import EventLog, transitions
 from .nut_clients import fetch_clients, merge_servers
-from .nut_writer import NutWriter, derive_status
+from .nut_writer import NutWriter, RuntimeLowLatch, derive_status
 from .settings_store import SettingsStore
 from .state import DeviceState
 from .switchbot import SwitchBot
@@ -142,6 +142,7 @@ class Daemon:
         # Protocol driver for the configured model; raises on an unknown model.
         self._driver: DeviceDriver = devices.get_driver(config.ecoflow.model)
         self._writer = NutWriter(config.nut)
+        self._runtime_low = RuntimeLowLatch(config.nut)
         self._stop = asyncio.Event()
         self._last_write_monotonic = time.monotonic()
         self._autoshutdown = AutoShutdownController(config.auto_shutdown)
@@ -424,6 +425,8 @@ class Daemon:
                 "recover_soc_percent": self._config.auto_shutdown.recover_soc_percent,
                 "restore_on_recovery": self._config.auto_shutdown.restore_on_recovery,
                 "auto_shutdown_enabled": self._config.auto_shutdown.enabled,
+                "shutdown_runtime_seconds": self._config.nut.shutdown_runtime_seconds,
+                "min_load_watts": self._config.auto_shutdown.min_load_watts,
             },
         }
         if self._config.weather.enabled:
@@ -728,7 +731,9 @@ class Daemon:
         # heartbeats per second where the DELTA 3 sends one periodic frame --
         # dozens of atomic file rewrites a second, for data NUT re-reads every
         # two. (poll_interval_seconds is the BLE link watchdog, not this.)
-        status = derive_status(state, self._config.nut)
+        on_battery = derive_status(state, self._config.nut).startswith("OB")
+        runtime_low = self._runtime_low.update(state, on_battery, now)
+        status = derive_status(state, self._config.nut, runtime_low)
         interval = max(0.0, self._config.nut.min_write_interval_seconds)
         due = now - self._last_write_monotonic >= interval
         # A status change is never delayed: an outage must reach NUT clients at
@@ -736,6 +741,7 @@ class Daemon:
         if not due and status == self._latest_status:
             return
 
+        self._writer.runtime_low = runtime_low
         variables = self._writer.write(state)
         self._last_write_monotonic = now
         status = variables.get("ups.status", status)

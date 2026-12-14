@@ -147,7 +147,15 @@ function heroModel(s) {
   const flow = batteryFlow(s)?.watts ?? null;
   let dischargeMin = s.remain_discharge_minutes;
   if (dischargeMin == null && s.runtime_seconds > 0) dischargeMin = s.runtime_seconds / 60;
-  const toLow = dischargeMin != null && soc ? dischargeMin * Math.max(0, soc - th.low_battery_percent) / soc : null;
+  const runtimeStop = th.shutdown_runtime_seconds ? th.shutdown_runtime_seconds / 60 : null;
+  let toLow = dischargeMin != null && soc ? dischargeMin * Math.max(0, soc - th.low_battery_percent) / soc : null;
+  // Arrêt sur l'autonomie : il a lieu quand il reste runtimeStop minutes, ou au
+  // plancher en %, selon ce qui arrive en premier.
+  if (runtimeStop != null && dischargeMin != null) {
+    const byRuntime = Math.max(0, dischargeMin - runtimeStop);
+    toLow = toLow == null ? byRuntime : Math.min(toLow, byRuntime);
+  }
+  const stopWhen = runtimeStop != null ? `quand il restera ${frDuration(runtimeStop)} d'autonomie` : `à ${th.low_battery_percent} %`;
   const toCut = dischargeMin != null && soc ? dischargeMin * Math.max(0, soc - th.trigger_soc_percent) / soc : null;
   const total = servers.length;
   if (soc == null) return { key: "idle", th, title: "En attente des premières mesures", text: "", tiles: [], online, total };
@@ -171,10 +179,10 @@ function heroModel(s) {
       key: "wa", th, online, total,
       title: solar > 0 ? "Sur batterie et solaire" : "Sur batterie",
       text: toLow != null
-        ? `Coupure secteur. Au rythme actuel, les serveurs s'éteindront dans environ ${frDuration(toLow)}, à ${th.low_battery_percent} %.`
-        : `Coupure secteur. Les serveurs s'éteindront à ${th.low_battery_percent} %.`,
+        ? `Coupure secteur. Au rythme actuel, les serveurs s'éteindront dans environ ${frDuration(toLow)}, ${stopWhen}.`
+        : `Coupure secteur. Les serveurs s'éteindront ${stopWhen}.`,
       tiles: [
-        ["Avant l'arrêt", frDuration(toLow), "", `arrêt des serveurs à ${th.low_battery_percent} %`],
+        ["Avant l'arrêt", frDuration(toLow), "", `arrêt des serveurs ${stopWhen}`],
         ["Sortie", String(Math.round(s.output_watts ?? s.ac_output_watts ?? 0)), "W", "ce que la batterie fournit"],
         ["Solaire", String(Math.round(solar)), "W", solar > 0 ? "réduit la décharge" : "pas de production", "sun"],
         ["Batterie", flow == null ? "–" : `${flow < 0 ? "−" : "+"}${Math.abs(Math.round(flow))}`, "W", flow != null && flow < 0 ? "se vide" : "se charge"],
@@ -325,7 +333,8 @@ function renderScale(s, m) {
   const same = Math.abs(th.trigger_soc_percent - th.low_battery_percent) < 1;
   pos("#mkCut", same ? null : th.trigger_soc_percent, `${th.trigger_soc_percent} % · AC coupée`);
   pos("#mkLow", th.low_battery_percent,
-    same ? `${th.low_battery_percent} % · arrêt + AC coupée` : `${th.low_battery_percent} % · arrêt serveurs`);
+    th.shutdown_runtime_seconds ? `${th.low_battery_percent} % · plancher` :
+      same ? `${th.low_battery_percent} % · arrêt + AC coupée` : `${th.low_battery_percent} % · arrêt serveurs`);
   pos("#mkBack", th.restore_on_recovery ? th.recover_soc_percent : null, `${th.recover_soc_percent} % · reprise`);
   el("#scaleFill").style.width = `${soc ?? 0}%`;
   const now = el("#scaleNow");
@@ -333,15 +342,20 @@ function renderScale(s, m) {
   now.style.left = `${soc ?? 0}%`;
   const autoCut = s.thresholds?.auto_shutdown_enabled !== false;
   const items = [
-    [th.low_battery_percent, 0, "Les serveurs s'éteignent proprement, ensemble."],
+    [th.low_battery_percent, 0, th.shutdown_runtime_seconds
+      ? `Plancher : les serveurs s'éteignent au plus tard ici.`
+      : "Les serveurs s'éteignent proprement, ensemble."],
     [th.trigger_soc_percent, 1, autoCut
-      ? "Le pont coupe la sortie AC pour protéger la batterie."
+      ? (th.min_load_watts != null ? "Filet de sécurité : le pont coupe la sortie AC." : "Le pont coupe la sortie AC pour protéger la batterie.")
       : "Coupure de l'AC par le pont : désactivée dans les réglages."],
   ];
   if (th.restore_on_recovery) items.push([th.recover_soc_percent, 2, "Retour du secteur : AC rallumée, les serveurs redémarrent."]);
   // Du plus haut au plus bas : l'ordre dans lequel la batterie les franchit en se vidant.
   items.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
-  el("#scaleLegend").innerHTML = items.map(([v, , t]) => `<div><b>${v} %</b>${t}</div>`).join("");
+  const rules = [];
+  if (th.shutdown_runtime_seconds) rules.push(`<div><b>${escapeHtml(frDuration(th.shutdown_runtime_seconds / 60))}</b>Les serveurs s'éteignent proprement, ensemble, quand il reste cette autonomie.</div>`);
+  if (autoCut && th.min_load_watts != null) rules.push(`<div><b>&lt; ${th.min_load_watts} W</b>Serveurs éteints : le pont coupe la sortie AC.</div>`);
+  el("#scaleLegend").innerHTML = rules.join("") + items.map(([v, , t]) => `<div><b>${v} %</b>${t}</div>`).join("");
 }
 
 /** Une sortie : l'interrupteur reflète l'état réellement rapporté par la batterie. */

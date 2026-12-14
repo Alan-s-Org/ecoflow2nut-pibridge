@@ -1267,3 +1267,4 @@ body { background: var(--bg); font-family: Inter, -apple-system, BlinkMacSystemF
 .hero-tick { font-size: 0; border-top-color: color-mix(in srgb, var(--bg) 70%, transparent); }
 .hero-tick::before { content: attr(data-v); font-size: 10px; background: var(--bg); color: var(--text); padding: 0 4px; border-radius: 2px; }
 @media (max-width: 899px) { .nav { background: var(--glass-strong); } }
+.legend b { width: 64px; }

@@ -28,6 +28,12 @@ nut:
   realpower_nominal: 2400           # E2000 nameplate
   battery_warning_percent: 35
   battery_runtime_low_seconds: 300
+  # Arrêt des serveurs sur l'autonomie restante plutôt que sur la charge :
+  # LB est levé quand il reste au plus ce nombre de secondes, pendant
+  # shutdown_runtime_confirm_seconds (un pic de conso seul ne suffit pas).
+  # Le seuil thresholds.low_battery_percent reste un plancher.
+  shutdown_runtime_seconds: null    # ex. 1800 = 30 min
+  shutdown_runtime_confirm_seconds: 60
   battery_type: "LiFePO4"
   battery_voltage_nominal: 51.2
   input_transfer_low: 200
@@ -89,6 +95,10 @@ auto_shutdown:
   trigger_soc_percent: 10
   recover_soc_percent: 15
   grace_period_seconds: 300
+  # Coupe l'AC quand la sortie reste sous ce nombre de watts pendant
+  # load_grace_seconds : les serveurs sont éteints. null = désactivé.
+  min_load_watts: null
+  load_grace_seconds: 60
   cut_ac: true
   cut_usb: false
   cut_dc: false
