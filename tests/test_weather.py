@@ -184,7 +184,13 @@ DOWN = [
 
 
 def test_alert_switches_to_storm_and_targets_100():
-    g = WeatherGuard(_cfg(normal_max_charge_percent=80, storm_ac_charge_watts=1500))
+    g = WeatherGuard(
+        _cfg(
+            normal_max_charge_percent=80,
+            storm_ac_charge_watts=1500,
+            normal_requires_solar=False,
+        )
+    )
     assert g.targets() == (80, None)
     g.observe(ALERT, now=0)
     assert g.profile is Profile.STORM
@@ -242,3 +248,39 @@ def test_state_survives_restart(tmp_path):
 
 def test_missing_state_file_defaults_to_normal(tmp_path):
     assert weather.load_state(str(tmp_path / "absent.json")) == (False, None)
+
+
+def test_no_panel_keeps_full_charge_in_normal_weather():
+    g = WeatherGuard(_cfg(normal_max_charge_percent=80))
+    assert g.profile is Profile.NORMAL
+    assert g.targets(now=1000) == (100, None)
+    assert g.status(now=1000)["solar_present"] is False
+
+
+def test_panel_producing_enables_the_solar_margin_through_the_night():
+    g = WeatherGuard(_cfg(normal_max_charge_percent=80, solar_present_hours=20))
+    g.note_solar(2.0, now=0)  # noise, not a panel
+    assert g.targets(now=0) == (100, None)
+    g.note_solar(120.0, now=0)
+    assert g.targets(now=0) == (80, None)
+    # Night: 0 W for 14 h, the panel is still assumed plugged.
+    g.note_solar(0.0, now=14 * 3600)
+    assert g.targets(now=14 * 3600) == (80, None)
+    # A full day with no production: the panel has been unplugged.
+    assert g.targets(now=21 * 3600) == (100, None)
+
+
+def test_storm_still_wins_with_a_panel():
+    g = WeatherGuard(_cfg(normal_max_charge_percent=80))
+    g.note_solar(300.0, now=0)
+    g.observe(ALERT, now=0)
+    assert g.targets(now=0) == (100, None)
+
+
+def test_solar_seen_survives_restart(tmp_path):
+    path = str(tmp_path / "wx.json")
+    g = WeatherGuard(_cfg())
+    g.note_solar(200.0, now=456.0)
+    weather.save_state(path, g)
+    assert weather.load_solar_seen(path) == 456.0
+    assert weather.load_solar_seen(str(tmp_path / "absent.json")) is None

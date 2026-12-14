@@ -422,6 +422,7 @@ async def test_storm_profile_is_sent_once_then_back_to_normal(tmp_path: Path) ->
     cfg = daemon._config.weather
     cfg.enabled = True
     cfg.storm_ac_charge_watts = 1800
+    daemon._weather.note_solar(250.0, time.time())  # a panel is plugged
     client = _FakeClient()
     daemon._active_client = client
 
@@ -438,6 +439,16 @@ async def test_storm_profile_is_sent_once_then_back_to_normal(tmp_path: Path) ->
     await daemon._apply_weather_profile()
     assert _sent(client)[-1] == (0x31, bytes([80]))
     assert daemon._weather_status()["applied"] is True
+
+
+async def test_no_panel_keeps_the_storm_charge_limit(tmp_path: Path) -> None:
+    daemon = _e2000(tmp_path)
+    daemon._config.weather.enabled = True
+    client = _FakeClient()
+    daemon._active_client = client
+    await daemon._apply_weather_profile()
+    assert _sent(client) == [(0x31, bytes([100]))]
+    assert daemon._weather_status()["solar_present"] is False
 
 
 async def test_storm_profile_waits_for_a_connection(tmp_path: Path) -> None:

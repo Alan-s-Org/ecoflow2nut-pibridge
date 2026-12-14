@@ -116,3 +116,33 @@ def test_the_dashboard_snapshot_stays_live_between_writes(daemon, monkeypatch):
     daemon._on_state(_on_mains(soc=88.0))
     assert daemon._latest_state is not None
     assert daemon._latest_state.soc_percent == 88.0
+
+
+def test_no_false_outage_before_the_first_ac_reading(daemon, monkeypatch):
+    """After a restart the battery frame can beat the inverter's by a second."""
+    written: list[DeviceState] = []
+    monkeypatch.setattr(
+        daemon._writer, "write", lambda s: (written.append(s), {"ups.status": "OL"})[1]
+    )
+    now = [1000.0]
+    monkeypatch.setattr("ecoflow_nut.main.time.monotonic", lambda: now[0])
+
+    daemon._on_state(DeviceState(soc_percent=98.0))  # no AC evidence yet
+    assert written == []
+    now[0] += 1.0
+    daemon._on_state(_on_mains(98.0))
+    assert len(written) == 1
+    assert daemon._latest_status == "OL"
+
+
+def test_a_model_with_no_ac_reading_still_publishes_after_the_grace(daemon, monkeypatch):
+    written: list[DeviceState] = []
+    monkeypatch.setattr(
+        daemon._writer, "write", lambda s: (written.append(s), {"ups.status": "OB"})[1]
+    )
+    now = [1000.0]
+    monkeypatch.setattr("ecoflow_nut.main.time.monotonic", lambda: now[0])
+    daemon._on_state(DeviceState(soc_percent=50.0))
+    now[0] += 16.0
+    daemon._on_state(DeviceState(soc_percent=50.0))
+    assert len(written) == 1

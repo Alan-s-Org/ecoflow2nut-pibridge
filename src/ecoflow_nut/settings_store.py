@@ -377,6 +377,14 @@ FIELDS += (
         "Laisse de la marge au solaire.",
     ),
     Field(
+        "weather.normal_requires_solar",
+        ("weather", "normal_requires_solar"),
+        "bool",
+        "Marge solaire seulement si un panneau est branché",
+        WEATHER_GROUP,
+        help="Sans panneau vu depuis 20 h, la charge reste au maximum d'alerte.",
+    ),
+    Field(
         "weather.storm_max_charge_percent",
         ("weather", "storm_max_charge_percent"),
         "int",

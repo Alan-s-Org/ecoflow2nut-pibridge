@@ -667,3 +667,34 @@ async def test_solar_forecast_404_when_weather_is_off() -> None:
         assert (await client.get("/api/solar_forecast")).status == 404
     finally:
         await client.close()
+
+
+async def test_stop_does_not_wait_on_open_event_streams(harness: _Harness) -> None:
+    """A restart used to hang ~60 s on an open dashboard, then get SIGKILLed."""
+    import socket
+    import time
+
+    import aiohttp
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = WebServer(
+        WebConfig(host="127.0.0.1", port=port, auth_token="s3cret"),
+        state_provider=harness.state,
+        control=harness.control,
+        history=harness.history,
+        autoshutdown_status=harness.autoshutdown_status,
+        get_settings=harness.get_settings,
+        update_settings=harness.update_settings,
+        energy=harness.energy,
+        history_enabled=True,
+    )
+    await server.start()
+    async with aiohttp.ClientSession() as session:
+        resp = await session.get(f"http://127.0.0.1:{port}/api/events")
+        await _next_event(resp)
+        started = time.monotonic()
+        await asyncio.wait_for(server.stop(), timeout=10)
+        assert time.monotonic() - started < 5
+        resp.close()

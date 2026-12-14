@@ -50,6 +50,10 @@ GetSettingsFn = Callable[[], dict[str, Any]]
 UpdateSettingsFn = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
+# Put on an event stream's queue to end it (server shutdown).
+_CLOSE: dict[str, Any] = {}
+
+
 class HistoryFn(Protocol):
     """Down-sampled history over an absolute window."""
 
@@ -171,7 +175,9 @@ class WebServer:
     async def start(self) -> None:
         from aiohttp import web  # lazy: optional dependency
 
-        self._runner = web.AppRunner(self.build_app())
+        # Open /api/events streams never finish on their own: with aiohttp's
+        # default 60 s grace, a restart sat in shutdown until systemd killed it.
+        self._runner = web.AppRunner(self.build_app(), shutdown_timeout=3.0)
         await self._runner.setup()
         site = web.TCPSite(self._runner, self._config.host, self._config.port)
         await site.start()
@@ -183,6 +189,13 @@ class WebServer:
         )
 
     async def stop(self) -> None:
+        # Wake every event stream with the end marker so it returns at once.
+        for queue in list(self._subscribers):
+            with contextlib.suppress(asyncio.QueueEmpty):
+                while True:
+                    queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(_CLOSE)
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
@@ -312,6 +325,8 @@ class WebServer:
                     # dropping a stream that is merely quiet.
                     await response.write(b": keepalive\n\n")
                     continue
+                if payload is _CLOSE:
+                    break
                 await self._send_event(response, payload)
         except (ConnectionResetError, asyncio.CancelledError):
             pass
