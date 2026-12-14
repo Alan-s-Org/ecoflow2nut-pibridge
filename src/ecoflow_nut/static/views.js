@@ -274,8 +274,9 @@ function renderNow(s, m) {
       flow != null && flow < -8 ? "var(--warn)" : "var(--signal)") +
     `<div class="sub">Sorties</div>` +
     row(servers, watts(s.ac_output_watts), acOff ? "coupée" : "en ligne", acOff ? "var(--crit)" : "var(--signal)") +
-    row("Pont (USB)", watts(usbW), s.usb_output_on === false ? "coupée" : "en ligne",
-      s.usb_output_on === false ? "var(--crit)" : "var(--signal)");
+    row("Pont (USB)", watts(usbW),
+      s.usb_output_on === false ? "coupée" : s.usb_output_on == null ? "inconnu" : "en ligne",
+      s.usb_output_on === false ? "var(--crit)" : s.usb_output_on == null ? "var(--text-dim)" : "var(--signal)");
   let text;
   if (solar > 0 && grid <= 0) text = `<b>Le solaire</b> fournit ${watts(solar)}` +
     (flow != null && flow < -8 ? `, la batterie complète avec ${watts(-flow)}.` : ".");
