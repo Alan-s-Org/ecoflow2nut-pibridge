@@ -357,6 +357,12 @@ class WeatherGuardConfig:
     # AC charging power to set per profile (W). None leaves it untouched.
     storm_ac_charge_watts: int | None = None
     normal_ac_charge_watts: int | None = None
+    # The normal (solar) cap only makes sense with a panel to fill the gap: with
+    # this on, it applies only while a panel has produced within the last
+    # ``solar_present_hours`` (a night counts), otherwise the storm cap is kept.
+    normal_requires_solar: bool = True
+    solar_present_watts: float = 5.0
+    solar_present_hours: float = 20.0
     # Solar forecast: panel peak power (kWp), tilt (deg from horizontal) and
     # azimuth (Open-Meteo convention: 0 = south, -90 = east, 90 = west). With no
     # kWp the forecast still gives sunshine hours, but no watts.

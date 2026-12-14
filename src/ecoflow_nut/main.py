@@ -185,6 +185,7 @@ class Daemon:
         # Storm mode. State is persisted so a restart mid-storm stays in storm.
         self._weather = weather.WeatherGuard(config.weather)
         self._weather.restore(*weather.load_state(config.weather.state_file))
+        self._weather.solar_seen_at = weather.load_solar_seen(config.weather.state_file)
         # The (max %, AC W) targets last sent to the device, so a profile is
         # sent once per change rather than every poll. None = not sent yet.
         self._weather_applied: tuple[int, int | None] | None = None
@@ -725,6 +726,7 @@ class Daemon:
         now = time.monotonic()
         # Always keep the dashboard's snapshot live: it is just a reference.
         self._latest_state = state
+        self._weather.note_solar(state.solar_input_watts, time.time())
 
         # Rewriting the NUT file on every frame pegged a Pi Zero near 80% CPU
         # against a DELTA 2 generation device, which streams several subsystem

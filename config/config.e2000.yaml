@@ -166,6 +166,8 @@ weather:
   longitude: -62.83
   mode: auto                    # auto | storm | normal
   normal_max_charge_percent: 80
+  # Only with a panel plugged (production seen within 20 h); else storm cap.
+  normal_requires_solar: true
   storm_max_charge_percent: 100
   storm_ac_charge_watts: null   # e.g. 1800 to refill fast before the storm
   solar_kwp: null               # your panels' peak power (kWp) for the PV estimate

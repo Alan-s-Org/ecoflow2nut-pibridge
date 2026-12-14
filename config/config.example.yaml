@@ -175,6 +175,8 @@ weather:
   clear_after_hours: 6       # quiet time before leaving storm mode
   storm_max_charge_percent: 100
   normal_max_charge_percent: 80
+  # Only with a panel plugged (production seen within 20 h); else storm cap.
+  normal_requires_solar: true
   storm_ac_charge_watts: null   # e.g. 1500 to charge fast before the storm
   normal_ac_charge_watts: null  # null = leave the device setting alone
   # Solar forecast (/api/solar_forecast), from the same Open-Meteo call.

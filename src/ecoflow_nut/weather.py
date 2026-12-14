@@ -318,6 +318,8 @@ class WeatherGuard:
         self.last_check_at: float | None = None
         self.reasons: list[str] = []
         self.errors: dict[str, str] = {}
+        # Last time the panel produced (epoch s): see ``solar_present``.
+        self.solar_seen_at: float | None = None
 
     def restore(self, storm_active: bool, last_alert_at: float | None) -> None:
         self.storm_active = bool(storm_active)
@@ -341,6 +343,22 @@ class WeatherGuard:
                 log.info("weather.storm_off", quiet_hours=round(quiet / 3600, 1))
                 self.storm_active = False
 
+    def note_solar(self, watts: float | None, now: float) -> None:
+        """Record a live solar reading; production marks the panel as plugged."""
+        if watts is not None and watts >= self._cfg.solar_present_watts:
+            self.solar_seen_at = now
+
+    def solar_present(self, now: float | None = None) -> bool:
+        """True while a panel has produced within ``solar_present_hours``.
+
+        The XT60 reads 0 W at night whether a panel is plugged or not, so a
+        plugged panel is inferred from recent production, which spans a night.
+        """
+        if self.solar_seen_at is None:
+            return False
+        now = time.time() if now is None else now
+        return now - self.solar_seen_at <= self._cfg.solar_present_hours * 3600
+
     @property
     def profile(self) -> Profile:
         mode = self._cfg.mode
@@ -350,15 +368,22 @@ class WeatherGuard:
             return Profile.NORMAL
         return Profile.STORM if self.storm_active else Profile.NORMAL
 
-    def targets(self) -> tuple[int, int | None]:
-        """(max charge %, AC charge watts or None) for the current profile."""
+    def targets(self, now: float | None = None) -> tuple[int, int | None]:
+        """(max charge %, AC charge watts or None) for the current profile.
+
+        Without a panel the normal profile keeps the storm charge limit: the
+        margin left for solar would otherwise just be missing backup.
+        """
+        cfg = self._cfg
         if self.profile is Profile.STORM:
-            return self._cfg.storm_max_charge_percent, self._cfg.storm_ac_charge_watts
-        return self._cfg.normal_max_charge_percent, self._cfg.normal_ac_charge_watts
+            return cfg.storm_max_charge_percent, cfg.storm_ac_charge_watts
+        if cfg.normal_requires_solar and not self.solar_present(now):
+            return cfg.storm_max_charge_percent, cfg.normal_ac_charge_watts
+        return cfg.normal_max_charge_percent, cfg.normal_ac_charge_watts
 
     def status(self, now: float | None = None) -> dict[str, Any]:
         now = time.time() if now is None else now
-        max_soc, ac_watts = self.targets()
+        max_soc, ac_watts = self.targets(now)
         return {
             "enabled": self._cfg.enabled,
             "mode": self._cfg.mode,
@@ -370,6 +395,8 @@ class WeatherGuard:
             "last_alert_at": self.last_alert_at,
             "target_max_charge_percent": max_soc,
             "target_ac_charge_watts": ac_watts,
+            "solar_present": self.solar_present(now),
+            "solar_seen_at": self.solar_seen_at,
         }
 
 
@@ -381,6 +408,16 @@ def load_state(path: str) -> tuple[bool, float | None]:
         return bool(data.get("storm_active")), data.get("last_alert_at")
     except (OSError, ValueError, AttributeError):
         return False, None
+
+
+def load_solar_seen(path: str) -> float | None:
+    """Read the persisted time the panel last produced, if any."""
+    try:
+        with open(path) as handle:
+            value = json.load(handle).get("solar_seen_at")
+        return float(value) if value is not None else None
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
 
 
 def save_state(path: str, guard: WeatherGuard) -> None:
@@ -396,6 +433,7 @@ def save_state(path: str, guard: WeatherGuard) -> None:
                 {
                     "storm_active": guard.storm_active,
                     "last_alert_at": guard.last_alert_at,
+                    "solar_seen_at": guard.solar_seen_at,
                 },
                 handle,
             )
