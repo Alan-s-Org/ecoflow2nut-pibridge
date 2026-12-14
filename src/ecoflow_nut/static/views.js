@@ -568,7 +568,17 @@ function renderForecastText() {
     ? `environ ${FR.format(tomorrow.pv_kwh)} kWh` : `${FR.format(tomorrow.sun_hours)} h de soleil`;
   node.innerHTML = `<b>Demain : ${escapeHtml(amount)}.</b> ` + (onBattery
     ? "Sans retour du secteur, le soleil aidera à recharger la batterie."
-    : "Le soleil rechargera la batterie en partie, sans solliciter le secteur.");
+    : "Le soleil rechargera la batterie en partie, sans solliciter le secteur.") +
+    chargeCapText(s?.weather);
+}
+
+// Pourquoi la charge max est à ce niveau : panneau branché ou non, alerte.
+function chargeCapText(w) {
+  if (!w || w.enabled !== true || w.storm_active === true) return "";
+  const cap = w.target_max_charge_percent;
+  if (cap == null) return "";
+  const why = w.solar_present === true ? "Panneau branché" : w.solar_present === false ? "Pas de panneau" : null;
+  return why ? ` <span style="color:var(--text-dim)">${why} · charge max ${cap} %.</span>` : "";
 }
 
 // -- Journal des événements ------------------------------------------------- //

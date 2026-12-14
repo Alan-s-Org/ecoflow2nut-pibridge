@@ -32,6 +32,9 @@ from .switchbot import SwitchBot
 
 log = structlog.get_logger(__name__)
 
+# Longest wait for an AC-input reading before publishing a status anyway.
+AC_EVIDENCE_GRACE_SECONDS = 15.0
+
 # How long telemetry may go quiet before the watchdog intervenes.
 WATCHDOG_TIMEOUT_SECONDS = 120
 # How often the watchdog looks.
@@ -143,6 +146,7 @@ class Daemon:
         self._driver: DeviceDriver = devices.get_driver(config.ecoflow.model)
         self._writer = NutWriter(config.nut)
         self._runtime_low = RuntimeLowLatch(config.nut)
+        self._no_ac_since: float | None = None
         self._stop = asyncio.Event()
         self._last_write_monotonic = time.monotonic()
         self._autoshutdown = AutoShutdownController(config.auto_shutdown)
@@ -720,6 +724,25 @@ class Daemon:
             # Re-read each cycle so a live poll-interval edit takes effect.
             await self._sleep_or_stop(self._config.ecoflow.poll_interval_seconds)
 
+    def _ac_evidence_ready(self, state: DeviceState, now: float) -> bool:
+        """Hold NUT on its last status until the first AC-input reading.
+
+        Right after a (re)connect the battery frames can arrive before the
+        inverter's: with no AC voltage, flag or watts yet, ``derive_status``
+        would read "no draw" as an outage and flash OB to every client. Wait up
+        to ``AC_EVIDENCE_GRACE_SECONDS`` for real evidence, then publish anyway.
+        """
+        if (
+            state.ac_input_voltage is not None
+            or state.ac_input_present is not None
+            or state.ac_input_watts is not None
+        ):
+            self._no_ac_since = None
+            return True
+        if self._no_ac_since is None:
+            self._no_ac_since = now
+        return now - self._no_ac_since >= AC_EVIDENCE_GRACE_SECONDS
+
     def _on_state(self, state: DeviceState) -> None:
         if not state.is_complete:
             return
@@ -727,6 +750,8 @@ class Daemon:
         # Always keep the dashboard's snapshot live: it is just a reference.
         self._latest_state = state
         self._weather.note_solar(state.solar_input_watts, time.time())
+        if not self._ac_evidence_ready(state, now):
+            return
 
         # Rewriting the NUT file on every frame pegged a Pi Zero near 80% CPU
         # against a DELTA 2 generation device, which streams several subsystem
