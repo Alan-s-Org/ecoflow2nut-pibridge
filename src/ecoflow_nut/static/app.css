@@ -1267,3 +1267,7 @@ body { background: var(--bg); font-family: Inter, -apple-system, BlinkMacSystemF
 .hero-tick { font-size: 0; border-top-color: color-mix(in srgb, var(--bg) 70%, transparent); }
 .hero-tick::before { content: attr(data-v); font-size: 10px; background: var(--bg); color: var(--text); padding: 0 4px; border-radius: 2px; }
 @media (max-width: 899px) { .nav { background: var(--glass-strong); } }
+.tile .mix { display: flex; height: 4px; border-radius: 2px; overflow: hidden; background: var(--c-acin); margin: 6px 0 4px; max-width: 160px; }
+.tile .mix i { display: block; background: var(--sun); }
+.scale-mk.edge:not(.up):not(.back) { transform: translateX(-1px); text-align: left; }
+.scale-mk.edge:not(.up):not(.back)::after { margin: 3px 0 0; }

@@ -135,6 +135,21 @@ function frDuration(minutes) {
 const dashState = { s: null, forecast: null, events: [], openServer: null };
 
 /** Ce que la batterie fait, en un mot : secteur, batterie ou batterie faible. */
+/**
+ * Tuile solaire : la récolte du jour (kWh et part solaire de l'énergie entrée)
+ * quand le pont garde un historique, sinon la puissance du moment.
+ */
+function solarTile(solar, producing) {
+  const t = dashState.today;
+  if (t && t.solar_reported) {
+    const share = t.solar_share == null ? null : Math.round(t.solar_share * 100);
+    return ["Solaire aujourd'hui", FR.format(Math.round((t.solar_kwh ?? 0) * 10) / 10), "kWh",
+      (share == null ? "" : `${share} % solaire · ${100 - share} % réseau`) +
+        (solar > 0 ? ` · ${Math.round(solar)} W maintenant` : ""), "sun", share];
+  }
+  return ["Solaire", String(Math.round(solar)), "W", solar > 0 ? producing : "pas de production", "sun"];
+}
+
 function heroModel(s) {
   const th = { ...DEFAULT_THRESHOLDS, ...(s.thresholds || {}) };
   const soc = s.soc_percent;
@@ -161,7 +176,7 @@ function heroModel(s) {
       tiles: [
         ["Serveurs en ligne", String(online), total ? `/ ${total}` : "", total ? "encore connectés à NUT" : "aucun serveur déclaré"],
         ["Sortie", String(Math.round(s.output_watts ?? s.ac_output_watts ?? 0)), "W", "ce que la batterie fournit"],
-        ["Solaire", String(Math.round(solar)), "W", solar > 0 ? "aide à tenir" : "pas de production", "sun"],
+        solarTile(solar, "aide à tenir"),
         [`Avant ${th.trigger_soc_percent} %`, frDuration(toCut), "", "avant la coupure de l'AC"],
       ],
     };
@@ -176,7 +191,7 @@ function heroModel(s) {
       tiles: [
         ["Avant l'arrêt", frDuration(toLow), "", `arrêt des serveurs à ${th.low_battery_percent} %`],
         ["Sortie", String(Math.round(s.output_watts ?? s.ac_output_watts ?? 0)), "W", "ce que la batterie fournit"],
-        ["Solaire", String(Math.round(solar)), "W", solar > 0 ? "réduit la décharge" : "pas de production", "sun"],
+        solarTile(solar, "réduit la décharge"),
         ["Batterie", flow == null ? "–" : `${flow < 0 ? "−" : "+"}${Math.abs(Math.round(flow))}`, "W", flow != null && flow < 0 ? "se vide" : "se charge"],
       ],
     };
@@ -196,7 +211,7 @@ function heroModel(s) {
         : charging ? ["Recharge", frDuration(s.remain_charge_minutes), "", "avant 100 %"]
         : ["Batterie", "Stable", "", "ni charge ni décharge"],
       ["Sortie", String(Math.round(s.output_watts ?? s.ac_output_watts ?? 0)), "W", total ? `${total} serveur${total > 1 ? "s" : ""} + le pont` : "branché sur la batterie"],
-      ["Solaire", String(Math.round(solar)), "W", solar > 0 ? "en production" : "pas de production", "sun"],
+      solarTile(solar, "en production"),
       ["Sur batterie", frDuration(dischargeMin), "", "si coupure maintenant"],
     ],
   };
@@ -222,9 +237,10 @@ function renderHero(s, m) {
 }
 
 function renderTiles(m) {
-  el("#tiles").innerHTML = m.tiles.map(([k, v, u, d, cls]) =>
+  el("#tiles").innerHTML = m.tiles.map(([k, v, u, d, cls, share]) =>
     `<div class="tile${cls ? " " + cls : ""}"><span class="cap">${escapeHtml(k)}</span>` +
     `<div><div class="v">${escapeHtml(v)}${u ? `<small>${escapeHtml(u)}</small>` : ""}</div>` +
+    (share != null ? `<div class="mix" role="img" aria-label="${share} % solaire"><i style="width:${share}%"></i></div>` : "") +
     `<div class="d">${escapeHtml(d)}</div></div></div>`).join("");
 }
 
@@ -321,6 +337,8 @@ function renderScale(s, m) {
     if (v == null) return;
     n.style.left = `${v}%`;
     n.textContent = text;
+    // Près du bord gauche, le libellé part vers la droite au lieu de déborder.
+    n.classList.toggle("edge", v < 15);
   };
   const same = Math.abs(th.trigger_soc_percent - th.low_battery_percent) < 1;
   pos("#mkCut", same ? null : th.trigger_soc_percent, `${th.trigger_soc_percent} % · AC coupée`);
@@ -414,6 +432,28 @@ function renderState(s) {
   dashState.lastStatus = s.status;
 }
 
+// -- Récolte solaire du jour (rechargée au plus toutes les 5 min) ----------- //
+
+const TODAY_EVERY_MS = 5 * MINUTE;
+
+async function loadToday(force = false) {
+  const now = Date.now();
+  if (!force && dashState.todayAt && now - dashState.todayAt < TODAY_EVERY_MS) return;
+  dashState.todayAt = now;
+  const midnight = new Date();
+  midnight.setHours(0, 0, 0, 0);
+  try {
+    const d = await api("api/energy?" + new URLSearchParams({
+      since: Math.floor(midnight.getTime() / 1000),
+      until: Math.ceil(now / 1000),
+    }));
+    dashState.today = d && d.enabled !== false ? d : null;
+  } catch {
+    return;
+  }
+  if (dashState.s) renderState(dashState.s);
+}
+
 // -- Prévision solaire (rechargée au plus toutes les 30 min) --------------- //
 
 const FORECAST_EVERY_MS = 30 * MINUTE;
@@ -427,9 +467,18 @@ async function loadForecast(force = false) {
   try {
     dashState.forecast = await api("api/solar_forecast");
     el("#forecastCard").hidden = false;
+    el("#fcOff").hidden = true;
   } catch (err) {
-    // 404 : météo désactivée, ou pont sans prévision. La carte disparaît, sans bruit.
-    if (err.status === 404) { dashState.forecast = null; el("#forecastCard").hidden = true; return; }
+    // 404 : météo désactivée dans la config. La carte reste, avec la marche à suivre,
+    // pour qu'on sache que la prévision existe et comment l'allumer.
+    if (err.status === 404) {
+      dashState.forecast = null;
+      el("#forecastCard").hidden = false;
+      el("#fcOff").hidden = false;
+      for (const id of ["#fcDays", "#fcHours", "#fcText"]) el(id).innerHTML = "";
+      el("#fcText").hidden = true;
+      return;
+    }
     if (!dashState.forecast) el("#forecastCard").hidden = true;
     return;
   }
@@ -614,10 +663,12 @@ export const dashboard = {
     // nouveau polling rapide : l'état, lui, arrive par SSE.
     loadForecast(true);
     loadLog(true);
+    loadToday(true);
     this._timer = setInterval(() => {
       if (document.hidden) return;
       loadLog();
       loadForecast();
+      loadToday();
     }, LOG_EVERY_MS);
   },
   unmount() {
