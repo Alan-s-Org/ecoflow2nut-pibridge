@@ -1272,3 +1272,7 @@ body { background: var(--bg); font-family: Inter, -apple-system, BlinkMacSystemF
 .tile .mix i { display: block; background: var(--sun); }
 .scale-mk.edge:not(.up):not(.back) { transform: translateX(-1px); text-align: left; }
 .scale-mk.edge:not(.up):not(.back)::after { margin: 3px 0 0; }
+/* Les libellés de l'échelle restent dans la carte, quel que soit le seuil. */
+.scale-mk.edge-r { transform: translateX(calc(-100% + 1px)); text-align: right; }
+.scale-mk.edge-r::after, .scale-mk.edge-r.back::before { margin-left: auto; margin-right: 0; }
+.scale-mk.edge.up, .scale-mk.edge.back { transform: translateX(-1px); }

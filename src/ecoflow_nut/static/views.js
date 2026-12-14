@@ -347,6 +347,8 @@ function renderScale(s, m) {
     n.textContent = text;
     // Près du bord gauche, le libellé part vers la droite au lieu de déborder.
     n.classList.toggle("edge", v < 15);
+    // Près du bord droit, il part vers la gauche.
+    n.classList.toggle("edge-r", v > 75);
   };
   const same = Math.abs(th.trigger_soc_percent - th.low_battery_percent) < 1;
   pos("#mkCut", same ? null : th.trigger_soc_percent, `${th.trigger_soc_percent} % · AC coupée`);
